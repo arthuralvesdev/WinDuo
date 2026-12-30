@@ -50,6 +50,31 @@ internal static partial class WindowsNativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ServiceStatus
+    {
+        public uint ServiceType;
+        public uint CurrentState;
+        public uint ControlsAccepted;
+        public uint Win32ExitCode;
+        public uint ServiceSpecificExitCode;
+        public uint CheckPoint;
+        public uint WaitHint;
+    }
+
+    internal const uint ScManagerConnect = 0x0001;
+    internal const uint ServiceQueryStatus = 0x0004;
+    internal const uint ServiceRunning = 0x00000004;
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct WtsSessionInfo
     {
         public int SessionId;
@@ -319,6 +344,40 @@ internal static partial class WindowsNativeMethods
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static extern IntPtr CreateNamedPipeW(
+        string lpName,
+        uint dwOpenMode,
+        uint dwPipeMode,
+        uint nMaxInstances,
+        uint nOutBufferSize,
+        uint nInBufferSize,
+        uint nDefaultTimeOut,
+        ref SecurityAttributes lpSecurityAttributes);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial IntPtr OpenSCManagerW(
+        string? machineName,
+        string? databaseName,
+        uint desiredAccess);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial IntPtr OpenServiceW(
+        IntPtr scManager,
+        string serviceName,
+        uint desiredAccess);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool QueryServiceStatus(
+        IntPtr serviceHandle,
+        out ServiceStatus serviceStatus);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseServiceHandle(IntPtr scObject);
 
     [LibraryImport("kernel32.dll")]
     internal static partial IntPtr LocalFree(IntPtr hMem);

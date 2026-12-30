@@ -1,6 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using WinDuo.Core.Abstractions;
-using WinDuo.Core.Domain;
+using WinDuo.Core.Ipc;
 using WinDuo.Core.Platform;
 using WinDuo.Core.Services;
 using WinDuo.Integrations.SlimFreeRdp;
@@ -14,7 +14,8 @@ public sealed record WinDuoServiceOptions(
     string DataDirectory,
     string DependenciesDirectory,
     string SunshineExecutablePath,
-    string SlimFreeRdpExecutablePath)
+    string SlimFreeRdpExecutablePath,
+    string PipeName = WinDuoIpcConstants.DefaultPipeName)
 {
     public static WinDuoServiceOptions CreateDefault(string? rootDirectory = null)
     {
@@ -54,6 +55,7 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
+            services.AddSingleton<INamedPipeServerFactory>(new WindowsPipeServerFactory());
         }
         else
         {
@@ -64,6 +66,7 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, UnsupportedWindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, UnsupportedAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, UnsupportedProfileIsolationManager>();
+            services.AddSingleton<INamedPipeServerFactory, CrossPlatformPipeServerFactory>();
         }
 
         services.AddSingleton<ISessionLifecycleHook>(sp => new ProfileIsolationHook(
@@ -83,6 +86,8 @@ public static class ServiceRegistration
 
         services.AddSingleton<SessionOrchestrator>();
         services.AddSingleton<InstanceManager>();
+        services.AddSingleton(new WinDuoIpcServerOptions(PipeName: options.PipeName));
+        services.AddSingleton<WinDuoIpcServer>();
         return services;
     }
 }

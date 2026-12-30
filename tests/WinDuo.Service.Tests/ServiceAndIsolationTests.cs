@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using WinDuo.Core.Domain;
+using WinDuo.Core.Ipc;
 using WinDuo.Core.Services;
 using WinDuo.Service;
 using WinDuo.TestDoubles;
@@ -125,7 +126,12 @@ public sealed class ServiceAndIsolationTests : IDisposable
         var (manager, _) = CreateManager();
         await manager.StartInstanceAsync(InstanceName.Parse("winduo-seat1"));
 
-        using var worker = new WinDuoWorker(manager, _journal, NullLogger<WinDuoWorker>.Instance);
+        var ipcServer = new WinDuoIpcServer(
+            manager,
+            new CrossPlatformPipeServerFactory(),
+            new WinDuoIpcServerOptions(PipeName: $"winduo-worker-test-{Guid.NewGuid():N}"));
+
+        using var worker = new WinDuoWorker(manager, ipcServer, _journal, NullLogger<WinDuoWorker>.Instance);
         await worker.StartAsync(CancellationToken.None);
         await worker.StopAsync(CancellationToken.None);
 

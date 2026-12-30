@@ -1,4 +1,6 @@
 using WinDuo.Cli;
+using WinDuo.Core.Domain;
+using WinDuo.Core.Ipc;
 using WinDuo.Core.Platform;
 using WinDuo.Core.Services;
 using WinDuo.TestDoubles;
@@ -22,6 +24,27 @@ public sealed class CliApplicationTests : IDisposable
         }
     }
 
+    private sealed class InProcessTestServiceClient(InstanceManager manager) : IWinDuoServiceClient
+    {
+        public Task<IReadOnlyList<InstanceSummary>> ListInstancesAsync(CancellationToken cancellationToken = default) =>
+            manager.ListInstancesAsync(cancellationToken);
+
+        public Task<InstanceSummary?> GetInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+            manager.GetInstanceAsync(instance, cancellationToken);
+
+        public Task<SessionRuntimeInfo> StartInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+            manager.StartInstanceAsync(instance, cancellationToken);
+
+        public Task StopInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+            manager.StopInstanceAsync(instance, cancellationToken);
+
+        public Task<SessionRuntimeInfo> RecoverInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+            manager.RecoverInstanceAsync(instance, cancellationToken);
+
+        public Task<IReadOnlyList<SessionEvent>> GetLogsAsync(string? instanceName = null, int? last = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(manager.GetLogs(instanceName, last));
+    }
+
     private (CliApplication Cli, StringWriter Out, StringWriter Err) CreateCli(bool supportedOs = true)
     {
         var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
@@ -33,7 +56,7 @@ public sealed class CliApplicationTests : IDisposable
         var manager = new InstanceManager(store, orchestrator, _journal);
         var stdout = new StringWriter();
         var stderr = new StringWriter();
-        return (new CliApplication(manager, store, stdout, stderr), stdout, stderr);
+        return (new CliApplication(new InProcessTestServiceClient(manager), store, stdout, stderr), stdout, stderr);
     }
 
     [Fact]
@@ -48,9 +71,16 @@ public sealed class CliApplicationTests : IDisposable
     }
 
     [Fact]
-    public async Task ConfigCommands_InitShowAddRemove_Work()
+    public async Task ConfigCommands_InitShowAddRemove_WorkLocallyWithoutService()
     {
-        var (cli, stdout, _) = CreateCli();
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        // Use a real IPC client pointed at a non-existent pipe to prove config commands stay local.
+        var unavailableClient = new WinDuoIpcClient(
+            pipeName: $"winduo-nonexistent-{Guid.NewGuid():N}",
+            connectTimeout: TimeSpan.FromMilliseconds(100));
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var cli = new CliApplication(unavailableClient, store, stdout, stderr);
 
         Assert.Equal(0, await cli.RunAsync(["config", "init"]));
         Assert.Equal(0, await cli.RunAsync(["config", "add-profile", "winduo-tv"]));
@@ -59,10 +89,11 @@ public sealed class CliApplicationTests : IDisposable
 
         Assert.Equal(0, await cli.RunAsync(["config", "remove-profile", "winduo-tv"]));
         Assert.Equal(1, await cli.RunAsync(["config", "remove-profile", "winduo-tv"]));
+        Assert.Contains("not found", stderr.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task LifecycleCommands_StartStatusListLogsRecoverStop_WorkWithTestPlatform()
+    public async Task LifecycleCommands_StartStatusListLogsRecoverStop_Work()
     {
         var (cli, stdout, stderr) = CreateCli(supportedOs: true);
 

@@ -4,15 +4,19 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
+using WinDuo.Core.Ipc;
 using WinDuo.Core.Services;
 
 namespace WinDuo.Cli;
 
 /// <summary>
 /// Testable command-line front-end for WinDuo.
+/// Lifecycle and runtime queries (<c>start</c>, <c>stop</c>, <c>status</c>, <c>list</c>,
+/// <c>recover</c>, <c>logs</c>) go exclusively through <see cref="IWinDuoServiceClient"/> (no local
+/// fallback). <c>config</c> and <c>doctor</c> execute locally.
 /// </summary>
 public sealed class CliApplication(
-    InstanceManager instanceManager,
+    IWinDuoServiceClient serviceClient,
     IConfigurationStore configStore,
     TextWriter stdout,
     TextWriter stderr,
@@ -47,17 +51,22 @@ public sealed class CliApplication(
                 "stop" => await StopAsync(rest, cancellationToken),
                 "recover" => await RecoverAsync(rest, cancellationToken),
                 "config" => await ConfigAsync(rest, cancellationToken),
-                "logs" => Logs(rest),
+                "logs" => await LogsAsync(rest, cancellationToken),
                 "doctor" => await DoctorAsync(rest, cancellationToken),
                 _ => WriteUsageError($"Unknown command '{args[0]}'.")
             };
+        }
+        catch (WinDuoServiceUnavailableException ex)
+        {
+            stderr.WriteLine($"Service unavailable: {ex.Message}");
+            return 3;
         }
         catch (PlatformNotSupportedException ex)
         {
             stderr.WriteLine($"Platform not supported: {ex.Message}");
             return 2;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or SessionStartException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or SessionStartException or IpcProtocolException)
         {
             stderr.WriteLine($"Error: {ex.Message}");
             return 1;
@@ -77,14 +86,16 @@ public sealed class CliApplication(
         stdout.WriteLine();
         stdout.WriteLine("Usage: winduo <command> [arguments]");
         stdout.WriteLine();
-        stdout.WriteLine("Commands:");
+        stdout.WriteLine("Service commands (require running WinDuoService via named pipe):");
         stdout.WriteLine("  list                            List configured winduo-* instances and states");
         stdout.WriteLine("  status [instance]               Show detailed status for one or all instances");
-        stdout.WriteLine("  start <instance>                Start a winduo-* session (Windows 11 only)");
-        stdout.WriteLine("  stop <instance>                 Stop a running winduo-* session (Windows 11 only)");
+        stdout.WriteLine("  start <instance>                Start a winduo-* session");
+        stdout.WriteLine("  stop <instance>                 Stop a running winduo-* session");
         stdout.WriteLine("  recover <instance>              Restart/recover a degraded or faulted session");
-        stdout.WriteLine("  config show|init|add-profile|remove-profile");
         stdout.WriteLine("  logs [instance] [--last N]      Show recent orchestration events");
+        stdout.WriteLine();
+        stdout.WriteLine("Local commands:");
+        stdout.WriteLine("  config show|init|add-profile|remove-profile");
         stdout.WriteLine("  doctor [--format text|markdown|json]");
         stdout.WriteLine("  version                         Print CLI version");
     }
@@ -98,7 +109,7 @@ public sealed class CliApplication(
 
     private async Task<int> ListAsync(CancellationToken cancellationToken)
     {
-        var items = await instanceManager.ListInstancesAsync(cancellationToken);
+        var items = await serviceClient.ListInstancesAsync(cancellationToken);
         if (items.Count == 0)
         {
             stdout.WriteLine("No instances configured.");
@@ -128,7 +139,7 @@ public sealed class CliApplication(
         }
 
         var name = InstanceName.Parse(args[0]);
-        var item = await instanceManager.GetInstanceAsync(name, cancellationToken)
+        var item = await serviceClient.GetInstanceAsync(name, cancellationToken)
             ?? throw new KeyNotFoundException($"Unknown instance '{name}'.");
 
         stdout.WriteLine($"Instance:    {item.InstanceName}");
@@ -158,7 +169,7 @@ public sealed class CliApplication(
         }
 
         var name = InstanceName.Parse(args[0]);
-        var info = await instanceManager.StartInstanceAsync(name, cancellationToken);
+        var info = await serviceClient.StartInstanceAsync(name, cancellationToken);
         stdout.WriteLine($"Started '{info.InstanceName}' (session {info.WindowsSessionId}, {info.Network?.LoopbackAddress}, port {info.Network?.SunshineBasePort}).");
         return 0;
     }
@@ -171,7 +182,7 @@ public sealed class CliApplication(
         }
 
         var name = InstanceName.Parse(args[0]);
-        await instanceManager.StopInstanceAsync(name, cancellationToken);
+        await serviceClient.StopInstanceAsync(name, cancellationToken);
         stdout.WriteLine($"Stopped '{name}'.");
         return 0;
     }
@@ -184,7 +195,7 @@ public sealed class CliApplication(
         }
 
         var name = InstanceName.Parse(args[0]);
-        var info = await instanceManager.RecoverInstanceAsync(name, cancellationToken);
+        var info = await serviceClient.RecoverInstanceAsync(name, cancellationToken);
         stdout.WriteLine($"Recovered '{info.InstanceName}' -> {info.State} (session {info.WindowsSessionId}).");
         return 0;
     }
@@ -219,6 +230,12 @@ public sealed class CliApplication(
                     }
 
                     var name = InstanceName.Parse(args[1]);
+                    var config = await configStore.LoadAsync(cancellationToken);
+                    if (config.Profiles.Any(p => string.Equals(p.Name, name.Value, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new InvalidOperationException($"Profile '{name.Value}' already exists.");
+                    }
+
                     var profile = new SessionProfile(
                         Name: name.Value,
                         WindowsAccountName: name.Value,
@@ -227,7 +244,8 @@ public sealed class CliApplication(
                         Gpu: new GpuSelection(),
                         CpuAffinity: new CpuAffinitySpec());
 
-                    await instanceManager.AddProfileAsync(profile, cancellationToken);
+                    var updated = config.Profiles.Concat([profile]).ToList();
+                    await configStore.SaveAsync(config with { Profiles = updated }, cancellationToken);
                     stdout.WriteLine($"Added profile '{name.Value}'.");
                     return 0;
                 }
@@ -239,13 +257,18 @@ public sealed class CliApplication(
                     }
 
                     var name = InstanceName.Parse(args[1]);
-                    bool removed = await instanceManager.RemoveProfileAsync(name, cancellationToken);
-                    if (!removed)
+                    var config = await configStore.LoadAsync(cancellationToken);
+                    var remaining = config.Profiles
+                        .Where(p => !string.Equals(p.Name, name.Value, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+
+                    if (remaining.Count == config.Profiles.Count)
                     {
                         stderr.WriteLine($"Profile '{name.Value}' not found.");
                         return 1;
                     }
 
+                    await configStore.SaveAsync(config with { Profiles = remaining }, cancellationToken);
                     stdout.WriteLine($"Removed profile '{name.Value}'.");
                     return 0;
                 }
@@ -254,7 +277,7 @@ public sealed class CliApplication(
         }
     }
 
-    private int Logs(string[] args)
+    private async Task<int> LogsAsync(string[] args, CancellationToken cancellationToken)
     {
         string? instance = null;
         int last = 50;
@@ -272,7 +295,7 @@ public sealed class CliApplication(
             }
         }
 
-        var events = instanceManager.GetLogs(instance, last);
+        var events = await serviceClient.GetLogsAsync(instance, last, cancellationToken);
         if (events.Count == 0)
         {
             stdout.WriteLine("No log events recorded.");
