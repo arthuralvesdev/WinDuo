@@ -94,6 +94,32 @@ access (#101) → normalize DPI (#154) → launch Sunshine in the session → at
   The selected SlimFreeRDP build must be checked on Windows to confirm it supports
   `/from-stdin:force`; this behavior is not established by the Linux argument-builder tests.
 
+## GPU watchdog: idle release & automatic reconnection (rearm)
+
+When Moonlight disconnects abruptly and GPU/encoder resources remain allocated past
+`IdleGpuReleaseTimeout` (default `30s`), the watchdog executes a two-phase **release-and-rearm**
+cycle so the instance frees leaked GPU resources **and** returns to accepting new Moonlight
+connections without requiring a manual `winduo recover`:
+
+1. **Release**: stops the WinDuo-owned streaming host process (verified via `StopVerifiedAsync`
+   against WTS session ID, executable name, and creation timestamp) and invokes
+   `IGpuMonitor.ReleaseOrphanedGpuResourcesAsync`, removing the old streaming-host compensation so
+   a reused PID can never be touched on later shutdown.
+2. **Cooldown & Rearm**: after `IdleGpuRearmDelay` (default `2s`, giving the GPU driver time to
+   tear down the previous encoder/DXGI context), the watchdog automatically spawns a fresh idle
+   streaming host inside the existing Windows session (`RestartStreamingHostAsync`) and transitions
+   the session back to `Running`.
+3. **Anti-loop guard**: consecutive idle GPU recycles without a client connection are capped by
+   `MaxIdleGpuRecyclesWithoutClient` (default `2`), resetting to `0` as soon as a client connects;
+   exceeding the cap marks the session `Faulted` instead of recycling indefinitely.
+4. **Concurrency & manual `stop` precedence**: all watchdog actions and `start`/`stop`/`recover`
+   commands for the same instance serialize through a per-instance async gate
+   (`SessionOrchestrator.ExecuteExclusiveAsync`), re-evaluating live state under the lock before
+   acting so a manual `stop` issued during a watchdog cycle always leaves the session `Stopped`.
+
+Real DXGI/PDH GPU engine/VRAM/encoder and Sunshine client-connection probes on Windows are still
+explicitly `NotImplemented` (`null`), so end-to-end GPU leak cleanup remains `[W]`/`[V]`.
+
 ## Display
 
 SDR, 1920×1080, 60 Hz, 100 % DPI is the PoC baseline. High refresh rate (≥120 Hz) needs a
