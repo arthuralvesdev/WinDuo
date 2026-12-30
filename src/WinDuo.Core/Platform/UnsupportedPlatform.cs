@@ -1,4 +1,5 @@
 using WinDuo.Core.Abstractions;
+using WinDuo.Core.Domain;
 
 namespace WinDuo.Core.Platform;
 
@@ -14,7 +15,7 @@ public sealed class UnsupportedSessionPlatform : ISessionPlatform
 
     public Task<WindowsSessionHandle> EnsureSessionAsync(SessionLaunchRequest request, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
-    public Task<Domain.DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+    public Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
     public Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
@@ -30,4 +31,37 @@ public sealed class UnsupportedCredentialStore : ICredentialStore
     public Task<SensitiveString> GetOrCreatePasswordAsync(string accountName, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
     public Task DeleteAsync(string accountName, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+}
+
+public sealed class UnsupportedProcessRunner : IProcessRunner
+{
+    private const string Message = "Windows session-targeted process orchestration is only supported on Windows 11.";
+
+    public Task<ManagedProcessHandle> StartAsync(ManagedProcessSpec spec, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+
+    public Task<bool> IsRunningAsync(int processId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+
+    public Task StopAsync(int processId, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+}
+
+public sealed class UnsupportedAudioSessionRouter : IAudioSessionRouter
+{
+    private const string Message = "Windows per-session audio routing is only supported on Windows 11.";
+
+    public Task<AudioRoutingHandle> EstablishAsync(AudioRoutingPlan plan, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+
+    public Task TeardownAsync(AudioRoutingHandle handle, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+}
+
+public sealed class UnsupportedProfileIsolationManager : IProfileIsolationManager
+{
+    private const string Message = "Windows per-session user profile ACL isolation is only supported on Windows 11.";
+
+    public Task<IsolatedProfileLayout> EnsureIsolatedProfileAsync(
+        InstanceName instance,
+        SessionProfile profile,
+        string baseDataDirectory,
+        CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+
+    public Task ReleaseIsolatedProfileAsync(IsolatedProfileLayout layout, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 }

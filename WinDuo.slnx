@@ -2,10 +2,14 @@
   <Folder Name="/src/">
     <Project Path="src/WinDuo.Core/WinDuo.Core.csproj" />
     <Project Path="src/WinDuo.Integrations/WinDuo.Integrations.csproj" />
+    <Project Path="src/WinDuo.Windows/WinDuo.Windows.csproj" />
+    <Project Path="src/WinDuo.Service/WinDuo.Service.csproj" />
+    <Project Path="src/WinDuo.Cli/WinDuo.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/WinDuo.TestDoubles/WinDuo.TestDoubles.csproj" />
     <Project Path="tests/WinDuo.Core.Tests/WinDuo.Core.Tests.csproj" />
     <Project Path="tests/WinDuo.Integrations.Tests/WinDuo.Integrations.Tests.csproj" />
+    <Project Path="tests/WinDuo.Service.Tests/WinDuo.Service.Tests.csproj" />
   </Folder>
 </Solution>

@@ -22,7 +22,7 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 |---|---|
 | W1 Project foundation | Done on Linux; Windows validation [V] pending |
 | W2 Single-session PoC (orchestration side) | Orchestration, adapters, and Windows validation kit ready; real Windows PoC [V] pending |
-| W3 Service and CLI | Not started |
+| W3 Service and CLI | Implemented and tested on Linux with fakes; Windows service & platform APIs [W]/[V] pending |
 | W4 WinDuo Doctor | Not started |
 | W5 GPU watchdog and recovery | Not started |
 | W6 Controller isolation and multi-Steam | Not started |
@@ -37,19 +37,23 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 | `JsonConfigurationStore` | [L] | Atomic write via temp file + move. |
 | `DpiNormalizationPolicy` (#154 guard) | [L] decision logic / [V] effect | Whether forcing 100% DPI actually avoids the black screen is unverified. |
 | `UacAndLockPolicyGuard` (#101 guard) | [L] decision logic / [V] effect | Desktop-state detection on Windows not yet implemented. |
-| Platform interfaces (`ISessionPlatform`, `IHostProbe`, `IGpuMonitor`, `IControllerIsolationBackend`, ...) | — | Interfaces only. |
-| Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, compensation, and failure paths using test doubles; no Windows session API is implemented yet. |
-| SlimFreeRDP launch builder | [L] | Linux tests inspect the generated 1080p/60/100%-DPI/SDR arguments. The Windows executable and `from-stdin` support still need validation [V]. |
-| Sunshine config/launch builder | [L] | Linux tests inspect per-instance config and session target; Sunshine has not been launched by WinDuo. |
+| Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, compensation, and failure paths using test doubles. |
+| SlimFreeRDP launch builder | [L] | Linux tests inspect the generated 1080p/60/100%-DPI/SDR arguments. Real executable & `/from-stdin:force` need [V]. |
+| Sunshine config/launch builder | [L] | Linux tests inspect per-instance config and session target; Sunshine has not been launched by WinDuo [V]. |
+| Audio & profile isolation hooks (`AudioSessionHook`, `ProfileIsolationHook`, `ProfileLayoutBuilder`) | [L] / [S] | Hook wiring and isolated directory layout tested on Linux with fakes; real Windows audio endpoints & ACLs are [W]/[V]. |
+| `InstanceManager` & `WinDuo.Service` (`WinDuoWorker`, `ServiceRegistration`) | [L] / [S] / [W] | Profile CRUD, lifecycle, recovery, and graceful shutdown tested on Linux with fakes; `UseWindowsService` and `WinDuoService` execution under SCM are [W]/[V]. Non-Windows hosts register `Unsupported*` implementations that throw `PlatformNotSupportedException`. |
+| `WinDuo.Windows` (WTS session, `CreateProcessAsUserW`, DPAPI credentials, audio/profile adapters, host probe) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. |
+| `WinDuo.Cli` (`list`, `status`, `start`, `stop`, `recover`, `config`, `logs`, `version`) | [L] / [S] | All CLI commands tested on Linux (including non-zero exit code 2 when `start` runs on non-Windows). |
 | Windows validation kit (`docs/windows/*`, `scripts/*.ps1`) | [W] / [V] | PowerShell scripts parsed and linted with PSScriptAnalyzer on Linux (0 errors, 0 warnings); never executed on Windows 11. |
 | W2 integrated session | [V] | Requires TermWrap installation, real Windows RDP/session creation, Sunshine, GPU capture, and Moonlight client. |
 
 ## Latest Linux verification
 
-- `dotnet test WinDuo.slnx --no-restore`: 66 tests passed (55 Core, 11 Integrations).
-- `dotnet build WinDuo.slnx --no-restore`: passed with warnings treated as errors.
+- `dotnet build WinDuo.slnx --no-restore`: 0 warnings, 0 errors.
+- `dotnet test WinDuo.slnx --no-build --no-restore`: 77 tests passed (55 Core, 11 Integrations, 11 Service/CLI).
+- `dotnet format WinDuo.slnx --verify-no-changes --no-restore`: 0 formatting issues.
 - `pwsh -NoProfile -File tools/lint-powershell.ps1`: 6 scripts parsed, 0 errors, 0 warnings.
-- Tests of the orchestrator use explicit fakes and are [S]. Builder tests validate generated values only, not third-party executable behavior.
+- Orchestrator, service, and CLI lifecycle tests use explicit fakes in `tests/WinDuo.TestDoubles` and are [S].
 
 ## Regression requirements (OpenStreamMultiSeat issues)
 

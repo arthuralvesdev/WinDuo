@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Windows-specific platform implementations behind WinDuo.Core abstractions. Built cross-platform, executable only on Windows 11.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinDuo.Core\WinDuo.Core.csproj" />
+  </ItemGroup>
+</Project>

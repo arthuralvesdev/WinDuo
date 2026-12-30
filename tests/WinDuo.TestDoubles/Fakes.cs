@@ -148,6 +148,47 @@ public sealed class FakeStreamingHost : IStreamingHostAdapter
         Task.FromResult(new ManagedProcessSpec("sunshine.exe", [Path.Combine(configDirectory, "sunshine.conf")], TargetWindowsSessionId: windowsSessionId));
 }
 
+public sealed class FakeAudioSessionRouter : IAudioSessionRouter
+{
+    public List<AudioRoutingPlan> Established { get; } = [];
+    public List<AudioRoutingHandle> TornDown { get; } = [];
+
+    public Task<AudioRoutingHandle> EstablishAsync(AudioRoutingPlan plan, CancellationToken cancellationToken = default)
+    {
+        Established.Add(plan);
+        return Task.FromResult(new AudioRoutingHandle($"audio-{Established.Count}", plan, DateTimeOffset.UnixEpoch));
+    }
+
+    public Task TeardownAsync(AudioRoutingHandle handle, CancellationToken cancellationToken = default)
+    {
+        TornDown.Add(handle);
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class FakeProfileIsolationManager : IProfileIsolationManager
+{
+    public List<IsolatedProfileLayout> Prepared { get; } = [];
+    public List<IsolatedProfileLayout> Released { get; } = [];
+
+    public Task<IsolatedProfileLayout> EnsureIsolatedProfileAsync(
+        InstanceName instance,
+        SessionProfile profile,
+        string baseDataDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        var layout = WinDuo.Core.Services.ProfileLayoutBuilder.Build(instance, profile, baseDataDirectory);
+        Prepared.Add(layout);
+        return Task.FromResult(layout);
+    }
+
+    public Task ReleaseIsolatedProfileAsync(IsolatedProfileLayout layout, CancellationToken cancellationToken = default)
+    {
+        Released.Add(layout);
+        return Task.CompletedTask;
+    }
+}
+
 public static class Profiles
 {
     public static SessionProfile Seat(string name = "winduo-seat1", int dpi = 100) =>

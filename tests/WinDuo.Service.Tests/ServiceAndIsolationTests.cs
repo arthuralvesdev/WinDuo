@@ -1,0 +1,140 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using WinDuo.Core.Domain;
+using WinDuo.Core.Services;
+using WinDuo.Service;
+using WinDuo.TestDoubles;
+using Xunit;
+
+namespace WinDuo.Service.Tests;
+
+public sealed class ServiceAndIsolationTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "winduo-svc-" + Guid.NewGuid().ToString("N"));
+    private readonly FakeSessionPlatform _platform = new();
+    private readonly FakeProcessRunner _processes = new();
+    private readonly FakeCredentialStore _credentials = new();
+    private readonly FakeAudioSessionRouter _audio = new();
+    private readonly FakeProfileIsolationManager _profiles = new();
+    private readonly SessionEventJournal _journal = new();
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_dir))
+        {
+            Directory.Delete(_dir, recursive: true);
+        }
+    }
+
+    private (InstanceManager Manager, JsonConfigurationStore Store) CreateManager()
+    {
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        var hooks = new ISessionLifecycleHook[]
+        {
+            new ProfileIsolationHook(_profiles, Path.Combine(_dir, "data"), _journal),
+            new AudioSessionHook(_audio, _journal)
+        };
+        var orchestrator = new SessionOrchestrator(
+            new PortAllocator(), _platform, _processes, new FakeRdpAdapter(), new FakeStreamingHost(), _credentials,
+            new OrchestratorOptions("wfreerdp.exe", Path.Combine(_dir, "sunshine"), TimeSpan.FromSeconds(1)),
+            _journal, new ManualTimeProvider(), hooks);
+        return (new InstanceManager(store, orchestrator, _journal), store);
+    }
+
+    [Fact]
+    public void ProfileLayoutBuilder_BuildsPerInstanceIsolatedSubdirectories()
+    {
+        var name = InstanceName.Parse("winduo-seat2");
+        var layout = ProfileLayoutBuilder.Build(name, Profiles.Seat("winduo-seat2"), _dir);
+
+        Assert.Equal("winduo-seat2", layout.InstanceName);
+        Assert.StartsWith(Path.GetFullPath(_dir), layout.RootDirectory, StringComparison.Ordinal);
+        Assert.EndsWith("sunshine", layout.SunshineDirectory, StringComparison.Ordinal);
+        Assert.EndsWith("steam", layout.SteamDataDirectory, StringComparison.Ordinal);
+        Assert.EndsWith("appdata", layout.AppDataDirectory, StringComparison.Ordinal);
+        Assert.EndsWith("temp", layout.TempDirectory, StringComparison.Ordinal);
+        Assert.EndsWith("logs", layout.LogsDirectory, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InstanceManager_StartAndStop_WiresAudioAndProfileIsolationHooks()
+    {
+        var (manager, _) = CreateManager();
+        var seat = InstanceName.Parse("winduo-seat1");
+
+        var started = await manager.StartInstanceAsync(seat);
+        Assert.Equal(SessionState.Running, started.State);
+        Assert.Single(_profiles.Prepared);
+        Assert.Single(_audio.Established);
+        Assert.Equal($"winduo-audio-winduo-seat1-s{started.WindowsSessionId}", _audio.Established[0].SessionEndpointTag);
+
+        await manager.StopInstanceAsync(seat);
+        Assert.Single(_audio.TornDown);
+        Assert.Single(_profiles.Released);
+    }
+
+    [Fact]
+    public async Task InstanceManager_AddAndRemoveProfiles_EnforcesRules()
+    {
+        var (manager, _) = CreateManager();
+        var seat2 = InstanceName.Parse("winduo-seat2");
+
+        await manager.AddProfileAsync(Profiles.Seat("winduo-seat2"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.AddProfileAsync(Profiles.Seat("winduo-seat2")));
+
+        var all = await manager.ListInstancesAsync();
+        Assert.Equal(2, all.Count);
+
+        await manager.StartInstanceAsync(seat2);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.RemoveProfileAsync(seat2));
+
+        await manager.StopInstanceAsync(seat2);
+        Assert.True(await manager.RemoveProfileAsync(seat2));
+        Assert.False(await manager.RemoveProfileAsync(seat2));
+    }
+
+    [Fact]
+    public async Task InstanceManager_Recover_RestartsActiveSession()
+    {
+        var (manager, _) = CreateManager();
+        var seat = InstanceName.Parse("winduo-seat1");
+
+        var first = await manager.StartInstanceAsync(seat);
+        var recovered = await manager.RecoverInstanceAsync(seat);
+
+        Assert.Equal(SessionState.Running, recovered.State);
+        Assert.NotEqual(first.WindowsSessionId, recovered.WindowsSessionId);
+    }
+
+    [Fact]
+    public async Task Worker_StopAsync_ShutsDownAllActiveSessions()
+    {
+        var (manager, _) = CreateManager();
+        await manager.StartInstanceAsync(InstanceName.Parse("winduo-seat1"));
+
+        using var worker = new WinDuoWorker(manager, _journal, NullLogger<WinDuoWorker>.Instance);
+        await worker.StartAsync(CancellationToken.None);
+        await worker.StopAsync(CancellationToken.None);
+
+        var summary = await manager.GetInstanceAsync(InstanceName.Parse("winduo-seat1"));
+        Assert.Equal(SessionState.Stopped, summary!.Runtime!.State);
+        Assert.Empty(_processes.Running);
+    }
+
+    [Fact]
+    public async Task ServiceRegistration_OnNonWindows_RefusesToFakeSessionStart()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var services = new ServiceCollection();
+        services.AddWinDuoRuntime(WinDuoServiceOptions.CreateDefault(_dir));
+        using var provider = services.BuildServiceProvider();
+
+        var manager = provider.GetRequiredService<InstanceManager>();
+        await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
+            manager.StartInstanceAsync(InstanceName.Parse("winduo-seat1")));
+    }
+}
