@@ -2,13 +2,31 @@ using WinDuo.Core.Domain;
 
 namespace WinDuo.Core.Abstractions;
 
+/// <summary>A secret that never appears in <see cref="object.ToString"/>, logs, or record printing.</summary>
+public sealed class SensitiveString
+{
+    private readonly string _value;
+
+    public SensitiveString(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        _value = value;
+    }
+
+    public string Reveal() => _value;
+
+    public override string ToString() => "***";
+}
+
 public sealed record ManagedProcessSpec(
     string ExecutablePath,
     IReadOnlyList<string> Arguments,
     string? WorkingDirectory = null,
     IReadOnlyDictionary<string, string>? EnvironmentVariables = null,
     int? TargetWindowsSessionId = null,
-    bool RunHidden = true);
+    bool RunHidden = true,
+    SensitiveString? StandardInput = null,
+    long? ProcessorAffinityMask = null);
 
 public sealed record ManagedProcessHandle(
     int ProcessId,
@@ -37,11 +55,21 @@ public sealed record WindowsSessionHandle(
 public interface ISessionPlatform
 {
     bool IsSupportedOnCurrentOs { get; }
+
+    /// <summary>Waits until the RDP-created Windows session for the profile's account exists and is logged on.</summary>
     Task<WindowsSessionHandle> EnsureSessionAsync(SessionLaunchRequest request, CancellationToken cancellationToken = default);
+
     Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default);
     Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default);
     Task NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default);
     Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Stores generated passwords for <c>winduo-*</c> local accounts (DPAPI on Windows).</summary>
+public interface ICredentialStore
+{
+    Task<SensitiveString> GetOrCreatePasswordAsync(string accountName, CancellationToken cancellationToken = default);
+    Task DeleteAsync(string accountName, CancellationToken cancellationToken = default);
 }
 
 public interface IHostProbe

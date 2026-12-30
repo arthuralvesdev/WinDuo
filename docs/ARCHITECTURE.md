@@ -71,12 +71,14 @@ access (#101) → normalize DPI (#154) → launch Sunshine in the session → at
 
 ## Security boundaries
 
-- The service runs as SYSTEM because it must start processes in other sessions; the CLI talks to
+- The service is designed to run as SYSTEM because it must start processes in other sessions; the CLI talks to
   it over a named pipe restricted to Administrators (W3 design, [W]).
 - WinDuo never disables UAC, never injects into elevated processes, never touches anti-cheat
   drivers, never loads unsigned kernel drivers, never uses BYOVD.
-- `winduo-*` passwords are generated, stored with DPAPI (machine scope), and passed to
-  SlimFreeRDP through an environment variable, never on the command line.
+- `winduo-*` passwords are generated, stored with DPAPI (machine scope, planned), and passed to
+  SlimFreeRDP through standard input in the current launch builder, never on the command line.
+  The selected SlimFreeRDP build must be checked on Windows to confirm it supports
+  `/from-stdin:force`; this behavior is not established by the Linux argument-builder tests.
 
 ## Display
 

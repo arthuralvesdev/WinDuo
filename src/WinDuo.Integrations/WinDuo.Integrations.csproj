@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Out-of-process dependency adapters for TermWrap (MIT), SlimFreeRDP (Apache-2.0), Sunshine (GPL-3.0, invoked externally), HIDMaestro (MIT), and multi-Steam.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinDuo.Core\WinDuo.Core.csproj" />
+  </ItemGroup>
+</Project>

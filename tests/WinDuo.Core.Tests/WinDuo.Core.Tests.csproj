@@ -9,5 +9,6 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="coverlet.collector" />
     <ProjectReference Include="..\..\src\WinDuo.Core\WinDuo.Core.csproj" />
+    <ProjectReference Include="..\WinDuo.TestDoubles\WinDuo.TestDoubles.csproj" />
   </ItemGroup>
 </Project>

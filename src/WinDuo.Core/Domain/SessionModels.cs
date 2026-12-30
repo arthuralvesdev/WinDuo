@@ -81,7 +81,8 @@ public sealed record SessionProfile(
     bool EnforceSdrBaseline = true,
     bool NormalizeDpiOnStart = true,
     bool AllowIsolatedSteam = true,
-    string? ProfileRootDirectory = null);
+    string? ProfileRootDirectory = null,
+    string? StreamingBindAddress = null);
 
 public sealed record SessionRuntimeInfo(
     string InstanceName,

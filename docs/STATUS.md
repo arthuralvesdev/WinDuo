@@ -21,7 +21,7 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 | Milestone | State |
 |---|---|
 | W1 Project foundation | Done (see below) |
-| W2 Single-session PoC (orchestration side) | Not started |
+| W2 Single-session PoC (orchestration side) | In progress: orchestration and launch/config builders implemented; Windows PoC not run |
 | W3 Service and CLI | Not started |
 | W4 WinDuo Doctor | Not started |
 | W5 GPU watchdog and recovery | Not started |
@@ -38,6 +38,17 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 | `DpiNormalizationPolicy` (#154 guard) | [L] decision logic / [V] effect | Whether forcing 100% DPI actually avoids the black screen is unverified. |
 | `UacAndLockPolicyGuard` (#101 guard) | [L] decision logic / [V] effect | Desktop-state detection on Windows not yet implemented. |
 | Platform interfaces (`ISessionPlatform`, `IHostProbe`, `IGpuMonitor`, `IControllerIsolationBackend`, ...) | — | Interfaces only. |
+| Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, compensation, and failure paths using test doubles; no Windows session API is implemented yet. |
+| SlimFreeRDP launch builder | [L] | Linux tests inspect the generated 1080p/60/100%-DPI/SDR arguments. The Windows executable and `from-stdin` support still need validation [V]. |
+| Sunshine config/launch builder | [L] | Linux tests inspect per-instance config and session target; Sunshine has not been launched by WinDuo. |
+| W2 integrated session | [V] | Requires TermWrap installation, real Windows RDP/session creation, Sunshine, GPU capture, and Moonlight client. |
+
+## Latest Linux verification
+
+- `dotnet test WinDuo.slnx --no-restore`: 66 tests passed (55 Core, 11 Integrations).
+- `dotnet build WinDuo.slnx --no-restore`: included in the test command; passed with warnings treated as errors.
+- Tests of the orchestrator use explicit fakes and are [S]. Builder tests validate generated values only, not third-party executable behavior.
+- The current solution contains Core and Integrations plus their test projects. Other project directories are placeholders and are not part of W2 validation.
 
 ## Regression requirements (OpenStreamMultiSeat issues)
 

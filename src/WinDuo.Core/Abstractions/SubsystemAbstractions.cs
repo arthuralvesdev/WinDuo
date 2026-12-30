@@ -74,9 +74,11 @@ public interface IRdpClientAdapter
 {
     string DependencyName { get; }
     string LicenseSpdx { get; }
+
+    /// <summary>Builds the headless RDP client launch. The password goes through standard input, never the command line.</summary>
     ManagedProcessSpec BuildHeadlessConnectSpec(
         SessionProfile profile,
         NetworkAllocation network,
         string executablePath,
-        string? passwordEnvVarName = null);
+        SensitiveString password);
 }
