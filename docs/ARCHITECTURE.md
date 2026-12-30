@@ -75,11 +75,17 @@ access (#101) → normalize DPI (#154) → launch Sunshine in the session → at
   + `CreateProcessAsUserW`) and hold DPAPI current-user-scope credentials.
 - **CLI ↔ Service IPC**: `WinDuo.Cli` sends `start`, `stop`, `status`, `list`, `recover`, and
   `logs` exclusively over a versioned, length-prefixed JSON named pipe (`WinDuo.Control.v1`,
-  256 KiB max frame, explicit connect/request timeouts, never falling back to local execution when
-  the service is stopped). On Windows, `WindowsPipeServerFactory` creates the pipe via
-  `CreateNamedPipeW` with a protected DACL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` — `SYSTEM` `S-1-5-18` and
-  `Administrators` `S-1-5-32-544` by SID) and `PIPE_REJECT_REMOTE_CLIENTS` ([W]/[V]). Passwords
-  never travel over the pipe or appear in logs. `config` and `doctor` execute locally.
+  256 KiB max frame, never falling back to local execution when the service is stopped).
+  `config remove-profile` routes through the service when running (to protect active sessions) and
+  falls back to local config editing only when the service is stopped; `config init/show/add-profile`
+  and `doctor` execute locally. Timeouts are separated: connect `3s`, framing I/O `10s`, fast
+  queries `15s`, long lifecycle operations (`start`/`stop`/`recover`) `120s`. Oversized log queries
+  return the newest fitting events with a truncation notice; post-connect I/O failures or timeouts
+  return CLI exit code `4` warning that the operation outcome may be unknown. On Windows,
+  `WindowsPipeServerFactory` creates the pipe via `CreateNamedPipeW` with a protected DACL
+  (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` — `SYSTEM` `S-1-5-18` and `Administrators` `S-1-5-32-544` by SID),
+  `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` on startup ([W]/[V]). Passwords
+  never travel over the pipe or appear in logs.
 - WinDuo never disables UAC, never injects into elevated processes, never touches anti-cheat
   drivers, never loads unsigned kernel drivers, never uses BYOVD.
 - `winduo-*` passwords are generated, stored with DPAPI (current-user scope for `SYSTEM` +
