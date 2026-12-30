@@ -1,0 +1,84 @@
+# WinDuo architecture
+
+## Goal
+
+Run several independent Windows desktops on one PC, each streamed to its own Moonlight client,
+with reliable isolation (input, audio, profile, network), recovery, and diagnostics.
+
+## Streaming chain per instance
+
+```mermaid
+flowchart LR
+    SVC["WinDuo.Service (SYSTEM)"] -->|launch hidden, session 0| RDP["SlimFreeRDP wfreerdp.exe"]
+    RDP -->|"RDP to 127.0.0.N:3389 (TermWrap)"| SES["Windows session of winduo-seatN"]
+    SVC -->|launch in session N| SUN["Sunshine (own config, own ports, bound to 127.0.0.N+1 / LAN)"]
+    SUN -->|captures| SES
+    SUN -->|stream| ML["Moonlight client"]
+    SVC --> WD["GPU watchdog"]
+    SVC --> CTL["Controller ownership registry"]
+```
+
+Each instance gets its own loopback alias starting at `127.0.0.2`. Windows refuses an RDP
+connection to `127.0.0.1` from the same machine, and loopback aliases such as `127.0.0.2` are the
+commonly reported way around that with rdpwrap/TermWrap ([V]: to be confirmed in W2 validation).
+
+## Projects
+
+| Project | Responsibility | OS dependency |
+|---|---|---|
+| `WinDuo.Core` | Domain model, instance naming, port allocation, config store, policies (DPI, UAC/lock), session orchestrator, recovery state machine, GPU watchdog, controller ownership, interfaces for everything platform-specific | None |
+| `WinDuo.Diagnostics` | Doctor engine, checks, reports | None (checks consume `HostCapabilities`) |
+| `WinDuo.Integrations` | Command-line/config builders for SlimFreeRDP, Sunshine, TermWrap detection, HIDMaestro adapter contract, multi-Steam layout | None (generates arguments and files) |
+| `WinDuo.Windows` | Windows implementations of the interfaces (WTS, process-in-session, DPI, registry, WMI) | Windows only, guarded by `[SupportedOSPlatform("windows")]` |
+| `WinDuo.Service` | Worker host, `UseWindowsService`, composition root | Runs as a service only on Windows |
+| `WinDuo.Cli` | `winduo` command line | Cross-platform; Windows-only commands refuse to run elsewhere |
+| `WinDuo.Manager` | UI-agnostic view models for the future tray app | None |
+| `drivers/WinDuo.Idd` | Study only (W7) | Windows driver |
+
+Dependency rule (enforced by architecture tests): `Core` references nothing in the solution;
+`Diagnostics`, `Integrations`, `Manager` only reference `Core`; only `Windows`, `Service`, `Cli`
+may reference `WinDuo.Windows`.
+
+## No fake production implementations
+
+Test doubles live in test projects. On a non-Windows OS the composition root registers
+`UnsupportedPlatform` implementations that **throw `PlatformNotSupportedException`** with a clear
+message, so nothing can silently "succeed" on Linux. The only exception is the explicit
+`--simulate` mode of the CLI, which uses a clearly labelled in-memory simulator and prints
+`SIMULATION` on every line of output.
+
+## Session lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> Starting: start
+    Starting --> Running: RDP up + Sunshine up + DPI ok
+    Starting --> Faulted: step failed (rolled back)
+    Running --> Degraded: health check failed
+    Degraded --> Recovering: watchdog
+    Recovering --> Running: recovered
+    Recovering --> Faulted: max attempts reached
+    Running --> Stopping: stop
+    Degraded --> Stopping: stop
+    Faulted --> Stopping: stop / recover
+    Stopping --> Stopped
+```
+
+Start sequence (orchestrator): allocate network → ensure Windows session (RDP) → check desktop
+access (#101) → normalize DPI (#154) → launch Sunshine in the session → attach controllers (#162)
+→ Running. Any failure rolls back the steps already done, in reverse order.
+
+## Security boundaries
+
+- The service runs as SYSTEM because it must start processes in other sessions; the CLI talks to
+  it over a named pipe restricted to Administrators (W3 design, [W]).
+- WinDuo never disables UAC, never injects into elevated processes, never touches anti-cheat
+  drivers, never loads unsigned kernel drivers, never uses BYOVD.
+- `winduo-*` passwords are generated, stored with DPAPI (machine scope), and passed to
+  SlimFreeRDP through an environment variable, never on the command line.
+
+## Display
+
+SDR, 1920×1080, 60 Hz, 100 % DPI is the PoC baseline. High refresh rate (≥120 Hz) needs a
+virtual display per session — see `docs/IDD-FEASIBILITY.md`.

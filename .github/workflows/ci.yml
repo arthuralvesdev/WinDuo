@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore WinDuo.slnx
+      - name: Format check
+        run: dotnet format WinDuo.slnx --verify-no-changes --no-restore
+      - name: Build (analyzers as errors)
+        run: dotnet build WinDuo.slnx --no-restore -c Release
+      - name: Test
+        run: dotnet test WinDuo.slnx --no-build -c Release --collect:"XPlat Code Coverage"
+      - name: Vulnerable packages
+        run: dotnet list WinDuo.slnx package --vulnerable --include-transitive
+
+  powershell-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse + PSScriptAnalyzer
+        shell: pwsh
+        run: ./tools/lint-powershell.ps1

@@ -1,0 +1,29 @@
+name: Windows validation result
+description: Report the result of a scenario from docs/windows/VALIDATION-CHECKLIST.md
+labels: [validation]
+body:
+  - type: input
+    id: scenario
+    attributes:
+      label: Scenario ID (e.g. V-W2-03)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options: [Pass, Fail, Blocked]
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Observed vs expected
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Hardware and software
+    validations:
+      required: true
