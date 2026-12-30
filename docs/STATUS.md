@@ -22,9 +22,9 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 |---|---|
 | W1 Project foundation | Done on Linux; Windows validation [V] pending |
 | W2 Single-session PoC (orchestration side) | Orchestration, adapters, and Windows validation kit ready; real Windows PoC [V] pending |
-| W3 Service and CLI | Complete on Linux (including real named-pipe IPC tests); Windows service, pipe ACL & platform APIs [W]/[V] pending |
+| W3 Service and CLI | Complete on Linux (including real named-pipe IPC tests and connect-error differentiation); Windows service, pipe ACL, `WaitNamedPipeW` probe & platform APIs [W]/[V] pending |
 | W4 WinDuo Doctor | Engine, cross-platform checks, `Unknown` handling, and registry probes implemented; hardware probes partially unimplemented (see below); real Windows validation [W]/[V] pending |
-| W5 GPU watchdog and recovery | Not started |
+| W5 GPU watchdog and recovery | Watchdog engine, health evaluator, ownership guard, recovery state machine, and simulated failure tests [L]/[S] complete; `WindowsGpuMonitor` (`ProcessIdToSessionId` guard + explicit `NotImplemented` GPU/client telemetry) [W]/[V] pending |
 | W6 Controller isolation and multi-Steam | Not started |
 | W7 Manager and IDD study | Not started |
 
@@ -36,6 +36,7 @@ To avoid any false success in production, the following return explicit `NotImpl
 2. **Per-session CoreAudio / virtual audio sink routing** (`WindowsAudioSessionRouter.EstablishAsync`): returns `AudioRoutingStatus.NotImplemented` and logs a warning in `AudioSessionHook`. Audio currently relies on SlimFreeRDP `/audio-mode:redirect`.
 3. **Native C# hardware probes in `WindowsHostProbe`**: DXGI GPU/PCIe topology (`Gpus`), DisplayConfig monitors (`Displays`), CoreAudio endpoints (`AudioEndpoints`), and live TermWrap Event Log offset verification (`TermWrapOffsetMatched`) return `null` so WinDuo Doctor emits `DiagnosticSeverity.Unknown` (never fake `Pass` or `Fail`). Registry probes for UAC/lock policies, TermWrap `ServiceDll` / `fDenyTSConnections`, and AntiCheat service keys are implemented `[W]/[V]`. Use `scripts/diagnose-host.ps1` on Windows 11 for full hardware capture.
 4. **Cross-session custom `EnvironmentVariables` overrides and `StandardInput` redirection** in `WindowsProcessRunner`: throws `NotSupportedException` instead of silently ignoring them. Standard user environment is loaded via `CreateEnvironmentBlock`.
+5. **Native C# DXGI/PDH GPU engine/VRAM/encoder & Moonlight client telemetry** in `WindowsGpuMonitor.SampleSessionAsync`: verifies the tracked streaming host PID via `ProcessIdToSessionId` (`[W]/[V]`), but returns `TelemetryProbeStatus.NotImplemented` with `null` for `GpuUtilizationPercent`, `AllocatedVramMb`, `EncoderSessionActive`, `ClientConnected`, and `CaptureStalledOrBlackFrame` so the watchdog never acts on invented zeros or booleans.
 
 ## Components
 
@@ -49,9 +50,10 @@ To avoid any false success in production, the following return explicit `NotImpl
 | `AccountOwnershipGuard` & `WindowsCommandLineBuilder` | [L] | Refuses accounts without `[WinDuo-Managed]` marker; derives per-account SHA-256 DPAPI entropy; escapes Windows command lines per `CommandLineToArgvW`. |
 | Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, account provisioning hook, DPI unknown/unimplemented states, compensation, and failure paths using test doubles. |
 | SlimFreeRDP & Sunshine adapters | [L] / [V] | Launch arguments and `sunshine.conf` generation tested on Linux; real executables and `/from-stdin:force` need [V]. |
-| `WinDuo.Windows` (`WindowsSessionPlatform`, `WindowsProcessRunner`, `WindowsCredentialStore`, `WindowsAccountManager`, `WindowsPipeServerFactory`, `WindowsHostProbe`, `WindowsAudioSessionRouter`, `WindowsProfileIsolationManager`) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. DPAPI uses current-user scope (`SYSTEM`), per-account entropy, and fail-closed `SYSTEM`/`Administrators`-only SDDL DACL; control pipe uses `CreateNamedPipeW` with SID SDDL + `PIPE_REJECT_REMOTE_CLIENTS`; `WindowsHostProbe` queries `TermService` directly from SCM. |
-| Named-pipe IPC (`WinDuoIpcServer`, `WinDuoIpcClient`, `IpcFraming`) | [L] / [W] / [V] | Versioned length-prefixed JSON protocol (256 KiB cap, separated timeouts: connect 3s / I/O 10s / quick 15s / long 120s, zero passwords, continuous listener pre-allocation, log truncation to newest fitting events, Win32/IO backoff, exit code 4 on post-connect failure) tested over real named pipes on CachyOS. Windows SID ACL, `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` are [W]/[V]. |
-| `WinDuo.Service` & `WinDuo.Cli` | [L] / [S] / [W] | `start`/`stop`/`status`/`list`/`recover`/`logs` go exclusively over IPC (exit code 3 when service is stopped, exit code 4 on post-connect drop/timeout); `config remove-profile` routes through service when running and edits locally only when stopped; `config init/show/add-profile` and `doctor` stay local. |
+| `WinDuo.Windows` (`WindowsSessionPlatform`, `WindowsProcessRunner`, `WindowsCredentialStore`, `WindowsAccountManager`, `WindowsPipeServerFactory`, `WindowsPipeEndpointProbe`, `WindowsHostProbe`, `WindowsAudioSessionRouter`, `WindowsProfileIsolationManager`, `WindowsGpuMonitor`) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. DPAPI uses current-user scope (`SYSTEM`), per-account entropy, and fail-closed `SYSTEM`/`Administrators`-only SDDL DACL; control pipe uses `CreateNamedPipeW` with SID SDDL + `PIPE_REJECT_REMOTE_CLIENTS` and `WaitNamedPipeW` probing; `WindowsHostProbe` queries `TermService` directly from SCM; `WindowsGpuMonitor` verifies PID/session ownership via `ProcessIdToSessionId` and reports `NotImplemented`/`null` for unprobed GPU/client telemetry. |
+| Named-pipe IPC (`WinDuoIpcServer`, `WinDuoIpcClient`, `IpcFraming`, `CrossPlatformPipeEndpointProbe`) | [L] / [W] / [V] | Versioned length-prefixed JSON protocol (256 KiB cap, separated timeouts: connect 3s / I/O 10s / quick 15s / long 120s, zero passwords, continuous listener pre-allocation, log truncation to newest fitting events, Win32/IO backoff, exit code 3 on provably absent service, exit code 4 on unresponsive/post-connect failure, exit code 5 on access denied) tested over real named pipes on CachyOS. `config remove-profile` falls back to local editing ONLY when the service is provably absent (`NotRunning`). Windows SID ACL, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, and `WaitNamedPipeW` are [W]/[V]. |
+| `WinDuo.Service` & `WinDuo.Cli` | [L] / [S] / [W] | `start`/`stop`/`status`/`list`/`recover`/`logs` go exclusively over IPC (no local fallback); `config remove-profile` routes through service when running and edits locally only when service is provably absent (`NotRunning`, never on `AccessDenied` or `Unresponsive`); `config init/show/add-profile` and `doctor` stay local. `WinDuoWorker` runs `GpuWatchdogEngine` alongside the IPC server. |
+| GPU Watchdog (`WatchdogOwnershipGuard`, `SessionHealthEvaluator`, `RecoveryStateMachine`, `GpuWatchdogEngine`) | [L] / [S] / [V] | Pure OS-independent health evaluation, ownership guard (never touches non-WinDuo processes/sessions), bounded exponential-backoff recovery, `#101` lock/UAC hold, `#154` DPI drift check, and post-disconnect idle GPU cleanup tested on CachyOS (`WinDuo.Watchdog.Tests`). Real Windows GPU/client telemetry probes are not implemented yet and real-world effect is [V]. |
 | `WinDuo.Diagnostics` (Doctor + informational AntiCheatGuard) | [L] / [S] / [V] | Separates cross-platform, Windows-only (`Skipped` on Linux), and unprobed (`Unknown`) results. |
 | Architecture boundary tests (`WinDuo.Architecture.Tests`) | [L] | Enforces layering, zero `WinDuo.TestDoubles` in `src/`, and `[SupportedOSPlatform("windows")]` on all `WinDuo.Windows` public types. |
 | Windows validation kit (`docs/windows/*`, `scripts/*.ps1`) | [W] / [V] | 6 scripts parsed and linted with PSScriptAnalyzer (0 errors, 0 warnings); `install-service.ps1` copies binaries to `C:\Program Files\WinDuo\Service` with restricted ACL before `New-Service`. |
@@ -59,10 +61,10 @@ To avoid any false success in production, the following return explicit `NotImpl
 ## Latest Linux verification
 
 - `dotnet build WinDuo.slnx --no-restore`: 0 warnings, 0 errors.
-- `dotnet test WinDuo.slnx --no-build --no-restore`: **120 tests passed** (71 Core, 11 Integrations, 25 Service/CLI/IPC, 9 Diagnostics, 4 Architecture).
+- `dotnet test WinDuo.slnx --no-build --no-restore`: **136 tests passed** (71 Core, 11 Integrations, 28 Service/CLI/IPC, 9 Diagnostics, 13 Watchdog, 4 Architecture), verified **20 consecutive runs** with 0 failures.
 - `dotnet format WinDuo.slnx --verify-no-changes --no-restore`: 0 formatting issues.
 - `pwsh -NoProfile -File tools/lint-powershell.ps1`: 6 scripts parsed, 0 errors, 0 warnings.
-- Orchestrator, service, CLI lifecycle, and Windows-snapshot Doctor tests use explicit fakes in `tests/WinDuo.TestDoubles` and are [S].
+- Orchestrator, service, CLI lifecycle, watchdog failure scenarios, and Windows-snapshot Doctor tests use explicit fakes in `tests/WinDuo.TestDoubles` and are [S].
 
 ## Regression requirements (OpenStreamMultiSeat issues)
 
@@ -71,6 +73,6 @@ To avoid any false success in production, the following return explicit `NotImpl
 | [#162](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/162) controller leaks to Steam on main user | planned W6 | Not addressed |
 | [#154](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/154) black screen at 150/200% DPI | `DpiNormalizationPolicy` + `HKU\<SID>` DPI read + `DOC-DPI-01` | Logic [L]; live DPI mutation not implemented; real fix [V] |
 | [#101](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/101) elevated apps / lock screen | `UacAndLockPolicyGuard` + registry `DOC-UAC-01` | Logic [L]; real fix [V] |
-| GPU kept allocated after Moonlight disconnect | planned W5 | Not addressed |
+| GPU kept allocated after Moonlight disconnect | `GpuWatchdogEngine` + `SessionHealthEvaluator` + `WatchdogOwnershipGuard` + `RecoveryStateMachine` | Logic [L]/[S]; native Windows DXGI/PDH/client probe not yet implemented (explicit `NotImplemented`/`null`); real fix [V] |
 
 None of these issues is "solved". They have design-level guards and diagnostic checks whose real effect needs Windows 11.
