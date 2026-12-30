@@ -23,7 +23,8 @@ public enum WatchdogRecommendedAction
     FullSessionRecovery = 3,
     HoldForDesktopUnlock = 4,
     PauseForSecureDesktop = 5,
-    NormalizeDpi = 6
+    NormalizeDpi = 6,
+    RearmStreamingHost = 7
 }
 
 public sealed record WatchdogPolicyOptions(
@@ -33,7 +34,9 @@ public sealed record WatchdogPolicyOptions(
     int MaxConsecutiveRecoveries = 3,
     TimeSpan? InitialRecoveryBackoff = null,
     TimeSpan? MaxRecoveryBackoff = null,
-    TimeSpan? HealthyResetWindow = null)
+    TimeSpan? HealthyResetWindow = null,
+    TimeSpan? IdleGpuRearmDelay = null,
+    int MaxIdleGpuRecyclesWithoutClient = 2)
 {
     public static WatchdogPolicyOptions Default { get; } = new(
         IdleGpuReleaseTimeout: TimeSpan.FromSeconds(30),
@@ -42,11 +45,14 @@ public sealed record WatchdogPolicyOptions(
         MaxConsecutiveRecoveries: 3,
         InitialRecoveryBackoff: TimeSpan.FromSeconds(5),
         MaxRecoveryBackoff: TimeSpan.FromSeconds(60),
-        HealthyResetWindow: TimeSpan.FromSeconds(60));
+        HealthyResetWindow: TimeSpan.FromSeconds(60),
+        IdleGpuRearmDelay: TimeSpan.FromSeconds(2),
+        MaxIdleGpuRecyclesWithoutClient: 2);
 
     public TimeSpan EffectiveInitialBackoff => InitialRecoveryBackoff ?? TimeSpan.FromSeconds(5);
     public TimeSpan EffectiveMaxBackoff => MaxRecoveryBackoff ?? TimeSpan.FromSeconds(60);
     public TimeSpan EffectiveHealthyResetWindow => HealthyResetWindow ?? TimeSpan.FromSeconds(60);
+    public TimeSpan EffectiveIdleGpuRearmDelay => IdleGpuRearmDelay ?? TimeSpan.FromSeconds(2);
 }
 
 public sealed record SessionHealthObservation(
@@ -58,7 +64,8 @@ public sealed record SessionHealthObservation(
     int? ObservedDpiScalePercent,
     GpuSessionTelemetry Telemetry,
     bool StreamingIntentionallySuspended,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    bool ReadyToRearmStreamingHost = false);
 
 public sealed record SessionHealthReport(
     string InstanceName,
@@ -145,8 +152,24 @@ public static class SessionHealthEvaluator
                 Findings: findings);
         }
 
-        // 3. Streaming host crashed unexpectedly (unless intentionally suspended after idle GPU cleanup).
-        if (!obs.StreamingIntentionallySuspended && obs.StreamingHostAlive == false)
+        // 3. Streaming host intentionally suspended after idle GPU release: rearm once cooldown elapses
+        // so new Moonlight clients can connect again without a manual 'winduo recover'.
+        if (obs.StreamingIntentionallySuspended)
+        {
+            if (obs.ReadyToRearmStreamingHost)
+            {
+                findings.Add("Idle GPU release cooldown elapsed; rearming fresh streaming host to accept new client connections.");
+                return new SessionHealthReport(
+                    obs.Session.InstanceName,
+                    SessionHealthStatus.Degraded,
+                    WatchdogRecommendedAction.RearmStreamingHost,
+                    HasIdleGpuLeak: false,
+                    HasDpiDrift: hasDpiDrift,
+                    TargetDpiScalePercent: targetDpi,
+                    Findings: findings);
+            }
+        }
+        else if (obs.StreamingHostAlive == false)
         {
             findings.Add("Tracked streaming host process exited unexpectedly while Windows session is still active.");
             return new SessionHealthReport(

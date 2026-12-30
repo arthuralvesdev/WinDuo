@@ -99,14 +99,21 @@ public sealed class InstanceManager(
 
     public async Task<SessionRuntimeInfo> RecoverInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default)
     {
-        var current = orchestrator.GetSession(instance);
-        if (current is not null && current.State is not SessionState.Stopped)
-        {
-            journal.Record(instance.Value, SessionEventLevel.Warning, $"Recovering instance from state {current.State}.");
-            return await orchestrator.RestartAsync(instance, cancellationToken);
-        }
+        var config = await configStore.LoadAsync(cancellationToken);
+        var profile = config.Profiles.FirstOrDefault(p => string.Equals(p.Name, instance.Value, StringComparison.OrdinalIgnoreCase))
+            ?? throw new KeyNotFoundException($"No configured profile found for '{instance}'.");
 
-        return await StartInstanceAsync(instance, cancellationToken);
+        return await orchestrator.ExecuteExclusiveAsync(instance, async (scope, ct) =>
+        {
+            var current = scope.CurrentSession;
+            if (current is not null && current.State is not SessionState.Stopped)
+            {
+                journal.Record(instance.Value, SessionEventLevel.Warning, $"Recovering instance from state {current.State}.");
+                return await scope.RestartAsync(ct);
+            }
+
+            return await scope.StartAsync(profile, ct);
+        }, cancellationToken);
     }
 
     public async Task StopAllActiveAsync(CancellationToken cancellationToken = default)

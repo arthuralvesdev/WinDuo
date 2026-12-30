@@ -16,10 +16,14 @@ public sealed class ManualTimeProvider(DateTimeOffset? start = null) : TimeProvi
 public sealed class FakeProcessRunner : IProcessRunner
 {
     private int _nextPid = 1000;
+    private int _launchSeq;
     private readonly ConcurrentDictionary<int, ManagedProcessSpec> _running = new();
+    private readonly ConcurrentDictionary<int, ManagedProcessHandle> _handles = new();
 
     public List<ManagedProcessSpec> Started { get; } = [];
     public List<int> Stopped { get; } = [];
+    public List<int> StopAttempted { get; } = [];
+    public List<int> RefusedOwnershipStops { get; } = [];
     public Func<ManagedProcessSpec, bool>? FailWhen { get; set; }
 
     public IReadOnlyDictionary<int, ManagedProcessSpec> Running => _running;
@@ -32,20 +36,31 @@ public sealed class FakeProcessRunner : IProcessRunner
         }
 
         int pid = Interlocked.Increment(ref _nextPid);
+        int seq = Interlocked.Increment(ref _launchSeq);
+        var startedAt = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).AddSeconds(seq * 10);
+        var handle = new ManagedProcessHandle(pid, spec.ExecutablePath, startedAt, spec.TargetWindowsSessionId);
+
         lock (Started)
         {
             Started.Add(spec);
         }
 
         _running[pid] = spec;
-        return Task.FromResult(new ManagedProcessHandle(pid, spec.ExecutablePath, DateTimeOffset.UnixEpoch));
+        _handles[pid] = handle;
+        return Task.FromResult(handle);
     }
 
     public Task<bool> IsRunningAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(_running.ContainsKey(processId));
 
     public Task StopAsync(int processId, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default)
     {
+        lock (StopAttempted)
+        {
+            StopAttempted.Add(processId);
+        }
+
         _running.TryRemove(processId, out _);
+        _handles.TryRemove(processId, out _);
         lock (Stopped)
         {
             Stopped.Add(processId);
@@ -54,8 +69,70 @@ public sealed class FakeProcessRunner : IProcessRunner
         return Task.CompletedTask;
     }
 
+    public Task<ProcessStopOutcome> StopVerifiedAsync(
+        ManagedProcessHandle expectedProcess,
+        TimeSpan gracefulTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expectedProcess);
+        lock (StopAttempted)
+        {
+            StopAttempted.Add(expectedProcess.ProcessId);
+        }
+
+        if (!_handles.TryGetValue(expectedProcess.ProcessId, out var actual))
+        {
+            return Task.FromResult(ProcessStopOutcome.AlreadyExited);
+        }
+
+        bool sessionMatches = expectedProcess.WindowsSessionId is null ||
+                              actual.WindowsSessionId == expectedProcess.WindowsSessionId;
+        bool nameMatches = string.IsNullOrWhiteSpace(expectedProcess.ExecutablePath) ||
+                           string.Equals(
+                               Path.GetFileNameWithoutExtension(actual.ExecutablePath),
+                               Path.GetFileNameWithoutExtension(expectedProcess.ExecutablePath),
+                               StringComparison.OrdinalIgnoreCase);
+        bool timeMatches = expectedProcess.StartedAtUtc == DateTimeOffset.UnixEpoch ||
+                           Math.Abs((actual.StartedAtUtc - expectedProcess.StartedAtUtc).TotalSeconds) <= 2.0;
+
+        if (!sessionMatches || !nameMatches || !timeMatches)
+        {
+            lock (RefusedOwnershipStops)
+            {
+                RefusedOwnershipStops.Add(expectedProcess.ProcessId);
+            }
+
+            return Task.FromResult(ProcessStopOutcome.RefusedOwnershipMismatch);
+        }
+
+        _running.TryRemove(expectedProcess.ProcessId, out _);
+        _handles.TryRemove(expectedProcess.ProcessId, out _);
+        lock (Stopped)
+        {
+            Stopped.Add(expectedProcess.ProcessId);
+        }
+
+        return Task.FromResult(ProcessStopOutcome.Stopped);
+    }
+
     /// <summary>Simulates an unexpected crash (process disappears without WinDuo stopping it).</summary>
-    public void Crash(int processId) => _running.TryRemove(processId, out _);
+    public void Crash(int processId)
+    {
+        _running.TryRemove(processId, out _);
+        _handles.TryRemove(processId, out _);
+    }
+
+    /// <summary>
+    /// Simulates Windows reusing <paramref name="pid"/> for an unrelated process in another session
+    /// (or with a different executable / start time).
+    /// </summary>
+    public void SimulatePidReuse(int pid, string newExecutablePath, int newWindowsSessionId, DateTimeOffset? newStartedAtUtc = null)
+    {
+        var spec = new ManagedProcessSpec(newExecutablePath, [], TargetWindowsSessionId: newWindowsSessionId);
+        var startedAt = newStartedAtUtc ?? new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        _running[pid] = spec;
+        _handles[pid] = new ManagedProcessHandle(pid, newExecutablePath, startedAt, newWindowsSessionId);
+    }
 }
 
 public sealed class FakeSessionPlatform : ISessionPlatform
@@ -227,20 +304,26 @@ public sealed class FakeGpuMonitor(TimeProvider? timeProvider = null) : IGpuMoni
     public bool? CaptureStalledOrBlackFrame { get; set; } = false;
     public string? DiagnosticNote { get; set; }
     public Func<SessionRuntimeInfo, GpuSessionTelemetry>? CustomSampler { get; set; }
+    public Func<SessionRuntimeInfo, CancellationToken, Task>? BeforeSampleAsync { get; set; }
     public List<SessionRuntimeInfo> SampledSessions { get; } = [];
     public List<SessionRuntimeInfo> ReleaseCalls { get; } = [];
 
-    public Task<GpuSessionTelemetry> SampleSessionAsync(
+    public async Task<GpuSessionTelemetry> SampleSessionAsync(
         SessionRuntimeInfo session,
         CancellationToken cancellationToken = default)
     {
+        if (BeforeSampleAsync is not null)
+        {
+            await BeforeSampleAsync(session, cancellationToken);
+        }
+
         SampledSessions.Add(session);
         if (CustomSampler is not null)
         {
-            return Task.FromResult(CustomSampler(session));
+            return CustomSampler(session);
         }
 
-        return Task.FromResult(new GpuSessionTelemetry(
+        return new GpuSessionTelemetry(
             InstanceName: session.InstanceName,
             WindowsSessionId: session.WindowsSessionId,
             ProbeStatus: ProbeStatus,
@@ -251,7 +334,7 @@ public sealed class FakeGpuMonitor(TimeProvider? timeProvider = null) : IGpuMoni
             ClientConnected: ClientConnected,
             CaptureStalledOrBlackFrame: CaptureStalledOrBlackFrame,
             SampledAtUtc: _time.GetUtcNow(),
-            DiagnosticNote: DiagnosticNote));
+            DiagnosticNote: DiagnosticNote);
     }
 
     public Task<GpuResourceReleaseResult> ReleaseOrphanedGpuResourcesAsync(

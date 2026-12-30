@@ -28,16 +28,34 @@ public sealed record ManagedProcessSpec(
     SensitiveString? StandardInput = null,
     long? ProcessorAffinityMask = null);
 
+public enum ProcessStopOutcome
+{
+    Stopped = 0,
+    AlreadyExited = 1,
+    RefusedOwnershipMismatch = 2
+}
+
 public sealed record ManagedProcessHandle(
     int ProcessId,
     string ExecutablePath,
-    DateTimeOffset StartedAtUtc);
+    DateTimeOffset StartedAtUtc,
+    int? WindowsSessionId = null);
 
 public interface IProcessRunner
 {
     Task<ManagedProcessHandle> StartAsync(ManagedProcessSpec spec, CancellationToken cancellationToken = default);
     Task<bool> IsRunningAsync(int processId, CancellationToken cancellationToken = default);
     Task StopAsync(int processId, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verifies that <paramref name="expectedProcess"/> still refers to the same process launched by
+    /// WinDuo (matching WTS session ID, executable name, and creation timestamp to defend against PID
+    /// reuse) before terminating it.
+    /// </summary>
+    Task<ProcessStopOutcome> StopVerifiedAsync(
+        ManagedProcessHandle expectedProcess,
+        TimeSpan gracefulTimeout,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed record SessionLaunchRequest(

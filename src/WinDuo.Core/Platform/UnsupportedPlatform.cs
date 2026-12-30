@@ -49,6 +49,11 @@ public sealed class UnsupportedProcessRunner : IProcessRunner
     public Task<bool> IsRunningAsync(int processId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
     public Task StopAsync(int processId, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+
+    public Task<ProcessStopOutcome> StopVerifiedAsync(
+        ManagedProcessHandle expectedProcess,
+        TimeSpan gracefulTimeout,
+        CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 }
 
 public sealed class UnsupportedAudioSessionRouter : IAudioSessionRouter

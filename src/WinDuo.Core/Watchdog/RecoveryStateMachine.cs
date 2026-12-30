@@ -85,7 +85,9 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
         {
             var tracker = GetOrCreate(instanceName);
             tracker.TotalGpuReleases++;
+            tracker.IdleGpuRecyclesSinceLastConnect++;
             tracker.StreamingSuspendedForIdleGpu = true;
+            tracker.RearmNotBeforeUtc = nowUtc + _policy.EffectiveIdleGpuRearmDelay;
             tracker.HealthySinceUtc = null;
             tracker.LastRecoveryAttemptUtc = nowUtc;
         }
@@ -99,13 +101,47 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
         }
     }
 
-    public void ClearIdleGpuSuspension(string instanceName)
+    public bool IsReadyToRearmStreamingHost(string instanceName, DateTimeOffset nowUtc)
+    {
+        lock (_sync)
+        {
+            return _trackers.TryGetValue(instanceName, out var tracker) &&
+                   tracker.StreamingSuspendedForIdleGpu &&
+                   tracker.RearmNotBeforeUtc is DateTimeOffset at &&
+                   nowUtc >= at;
+        }
+    }
+
+    public bool HasExceededIdleGpuRecycleLimit(string instanceName)
+    {
+        lock (_sync)
+        {
+            return _trackers.TryGetValue(instanceName, out var tracker) &&
+                   tracker.IdleGpuRecyclesSinceLastConnect >= _policy.MaxIdleGpuRecyclesWithoutClient;
+        }
+    }
+
+    public void RecordStreamingRearmed(string instanceName)
     {
         lock (_sync)
         {
             if (_trackers.TryGetValue(instanceName, out var tracker))
             {
                 tracker.StreamingSuspendedForIdleGpu = false;
+                tracker.RearmNotBeforeUtc = null;
+            }
+        }
+    }
+
+    public void RecordClientConnected(string instanceName)
+    {
+        lock (_sync)
+        {
+            if (_trackers.TryGetValue(instanceName, out var tracker))
+            {
+                tracker.StreamingSuspendedForIdleGpu = false;
+                tracker.RearmNotBeforeUtc = null;
+                tracker.IdleGpuRecyclesSinceLastConnect = 0;
             }
         }
     }
@@ -180,9 +216,11 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
     {
         public int ConsecutiveRecoveries { get; set; }
         public int TotalGpuReleases { get; set; }
+        public int IdleGpuRecyclesSinceLastConnect { get; set; }
         public DateTimeOffset? LastRecoveryAttemptUtc { get; set; }
         public DateTimeOffset? CooldownUntilUtc { get; set; }
         public DateTimeOffset? HealthySinceUtc { get; set; }
+        public DateTimeOffset? RearmNotBeforeUtc { get; set; }
         public bool StreamingSuspendedForIdleGpu { get; set; }
         public bool DpiNotImplementedWarned { get; set; }
         public bool UnknownTelemetryWarned { get; set; }

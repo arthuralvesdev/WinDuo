@@ -132,10 +132,20 @@ public sealed class WindowsGpuMonitor(
                 Note: $"Refusing to stop PID {pid}: process is no longer in WinDuo WTS session {expectedSid} (possible PID reuse).");
         }
 
-        await processRunner.StopAsync(pid, _stopTimeout, cancellationToken);
-        return new GpuResourceReleaseResult(
-            GpuResourceReleaseOutcome.Released,
-            ReleasedProcessId: pid,
-            Note: $"Stopped WinDuo-owned streaming host PID {pid} in WTS session {expectedSid}.");
+        var expectedHandle = new ManagedProcessHandle(pid, string.Empty, DateTimeOffset.UnixEpoch, expectedSid);
+        var outcome = await processRunner.StopVerifiedAsync(expectedHandle, _stopTimeout, cancellationToken);
+        return outcome switch
+        {
+            ProcessStopOutcome.Stopped => new GpuResourceReleaseResult(
+                GpuResourceReleaseOutcome.Released,
+                ReleasedProcessId: pid,
+                Note: $"Stopped WinDuo-owned streaming host PID {pid} in WTS session {expectedSid}."),
+            ProcessStopOutcome.AlreadyExited => new GpuResourceReleaseResult(
+                GpuResourceReleaseOutcome.NothingToRelease,
+                Note: $"Tracked streaming host PID {pid} already exited."),
+            _ => new GpuResourceReleaseResult(
+                GpuResourceReleaseOutcome.RefusedNotOwned,
+                Note: $"Refusing to stop PID {pid}: process ownership check failed (possible PID reuse).")
+        };
     }
 }

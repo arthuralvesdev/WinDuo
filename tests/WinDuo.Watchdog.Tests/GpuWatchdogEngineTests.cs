@@ -92,11 +92,167 @@ public sealed class GpuWatchdogEngineTests
         Assert.Single(_gpu.ReleaseCalls);
         Assert.Empty(_platform.LoggedOff);
 
-        // 5. Subsequent cycle does not treat intentionally suspended streaming host as a crash.
-        _time.Advance(TimeSpan.FromSeconds(5));
+        // 5. During cooldown (< 2s default), intentionally suspended streaming host is NOT treated as a crash.
+        _time.Advance(TimeSpan.FromSeconds(1));
         var cycle5 = await watchdog.RunCycleAsync();
         Assert.Equal(SessionHealthStatus.Healthy, cycle5.Sessions[0].HealthStatus);
         Assert.Equal("none", cycle5.Sessions[0].ActionTaken);
+
+        // 6. Once rearm cooldown (2s) elapses, watchdog automatically rearms a fresh streaming host so
+        // a new Moonlight client can connect again without any manual 'winduo recover'.
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var cycle6 = await watchdog.RunCycleAsync();
+        Assert.Equal(WatchdogRecommendedAction.RearmStreamingHost, cycle6.Sessions[0].RecommendedAction);
+        Assert.Equal("rearmed-streaming-host", cycle6.Sessions[0].ActionTaken);
+
+        var rearmed = orchestrator.GetSession(InstanceName.Parse("winduo-seat1"))!;
+        Assert.Equal(SessionState.Running, rearmed.State);
+        Assert.NotNull(rearmed.StreamingHostProcessId);
+        Assert.NotEqual(streamingPid, rearmed.StreamingHostProcessId);
+        Assert.True(await _processes.IsRunningAsync(rearmed.StreamingHostProcessId.Value));
+
+        // 7. New client connects without any manual command -> session is Healthy and streaming again.
+        _gpu.ClientConnected = true;
+        _gpu.EncoderSessionActive = true;
+        _gpu.AllocatedVramMb = 480;
+        var cycle7 = await watchdog.RunCycleAsync();
+        Assert.Equal(SessionHealthStatus.Healthy, cycle7.Sessions[0].HealthStatus);
+        Assert.Equal("none", cycle7.Sessions[0].ActionTaken);
+        Assert.True(orchestrator.GetSession(InstanceName.Parse("winduo-seat1"))!.ClientConnected);
+    }
+
+    [Fact]
+    public async Task ReusedPid_IsNeverTerminated_InSuspendRestartOrStop()
+    {
+        var (orchestrator, _) = CreateHarness();
+        var seat = InstanceName.Parse("winduo-seat1");
+        var started = await orchestrator.StartAsync(Profiles.Seat("winduo-seat1"));
+        int originalStreamingPid = started.StreamingHostProcessId!.Value;
+        int originalRdpPid = started.RdpClientProcessId!.Value;
+
+        // Simulate Sunshine crashing and Windows reusing its PID for an unrelated console process.
+        _processes.Crash(originalStreamingPid);
+        _processes.SimulatePidReuse(originalStreamingPid, "game-on-console.exe", newWindowsSessionId: 1);
+
+        // Path 1: SuspendStreamingAsync must refuse to kill the reused PID.
+        var suspendOutcome = await orchestrator.SuspendStreamingAsync(seat, "idle GPU cleanup");
+        Assert.Equal(ProcessStopOutcome.RefusedOwnershipMismatch, suspendOutcome);
+        Assert.True(await _processes.IsRunningAsync(originalStreamingPid));
+        Assert.DoesNotContain(originalStreamingPid, _processes.Stopped);
+        Assert.Contains(originalStreamingPid, _processes.RefusedOwnershipStops);
+
+        // Path 2: RestartStreamingHostAsync starts a fresh streaming host while leaving reused PID untouched.
+        var restarted = await orchestrator.RestartStreamingHostAsync(seat, "rearm");
+        int newStreamingPid = restarted.StreamingHostProcessId!.Value;
+        Assert.NotEqual(originalStreamingPid, newStreamingPid);
+        Assert.True(await _processes.IsRunningAsync(originalStreamingPid));
+
+        // Path 3: Simulate RDP PID also being reused before StopAsync -> StopAsync must NOT kill either reused PID.
+        _processes.Crash(originalRdpPid);
+        _processes.SimulatePidReuse(originalRdpPid, "explorer.exe", newWindowsSessionId: 1);
+
+        await orchestrator.StopAsync(seat);
+        Assert.True(await _processes.IsRunningAsync(originalStreamingPid));
+        Assert.True(await _processes.IsRunningAsync(originalRdpPid));
+        Assert.False(await _processes.IsRunningAsync(newStreamingPid));
+        Assert.DoesNotContain(originalRdpPid, _processes.Stopped);
+    }
+
+    [Fact]
+    public async Task RestartStreamingHost_RemovesOldPidCompensation_SoStopNeverAttemptsOldPid()
+    {
+        var (orchestrator, _) = CreateHarness();
+        var seat = InstanceName.Parse("winduo-seat1");
+        var started = await orchestrator.StartAsync(Profiles.Seat("winduo-seat1"));
+        int oldStreamingPid = started.StreamingHostProcessId!.Value;
+
+        // Restart streaming host -> old PID is stopped and its compensation MUST be removed.
+        var restarted = await orchestrator.RestartStreamingHostAsync(seat, "crash recovery");
+        int newStreamingPid = restarted.StreamingHostProcessId!.Value;
+        Assert.NotEqual(oldStreamingPid, newStreamingPid);
+
+        // Clear attempt log and simulate another process reusing the old PID before StopAsync.
+        _processes.StopAttempted.Clear();
+        _processes.SimulatePidReuse(oldStreamingPid, "unrelated.exe", newWindowsSessionId: 1);
+
+        await orchestrator.StopAsync(seat);
+
+        // StopAsync must stop the NEW streaming PID and NEVER even attempt to stop the OLD PID.
+        Assert.Contains(newStreamingPid, _processes.StopAttempted);
+        Assert.DoesNotContain(oldStreamingPid, _processes.StopAttempted);
+        Assert.True(await _processes.IsRunningAsync(oldStreamingPid));
+    }
+
+    [Fact]
+    public async Task ManualStop_DuringWatchdogCycle_LeavesSessionStopped()
+    {
+        var (orchestrator, watchdog) = CreateHarness();
+        var seat = InstanceName.Parse("winduo-seat1");
+        var started = await orchestrator.StartAsync(Profiles.Seat("winduo-seat1"));
+
+        // Simulate a streaming host crash so the watchdog WOULD restart it if not stopped manually.
+        _processes.Crash(started.StreamingHostProcessId!.Value);
+
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowProbeFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _gpu.BeforeSampleAsync = async (_, _) =>
+        {
+            probeEntered.TrySetResult();
+            await allowProbeFinish.Task;
+        };
+
+        // Start watchdog cycle; pause mid-probe.
+        Task<WatchdogCycleSummary> watchdogTask = watchdog.RunCycleAsync();
+        await probeEntered.Task;
+
+        // User requests manual 'stop' while watchdog is mid-cycle.
+        await orchestrator.StopAsync(seat);
+        Assert.Equal(SessionState.Stopped, orchestrator.GetSession(seat)!.State);
+
+        // Let watchdog finish its cycle; it must re-evaluate under the lock and abort without restarting.
+        allowProbeFinish.TrySetResult();
+        var summary = await watchdogTask;
+
+        Assert.Single(summary.Sessions);
+        Assert.Equal("aborted-state-changed", summary.Sessions[0].ActionTaken);
+        Assert.Equal(SessionState.Stopped, orchestrator.GetSession(seat)!.State);
+        Assert.Empty(_processes.Running);
+    }
+
+    [Fact]
+    public async Task IdleGpuRecycleLimit_StopsInfiniteRecycleLoopWithoutClient()
+    {
+        var policy = new WatchdogPolicyOptions(
+            IdleGpuReleaseTimeout: TimeSpan.FromSeconds(10),
+            IdleGpuRearmDelay: TimeSpan.FromSeconds(2),
+            MaxIdleGpuRecyclesWithoutClient: 1);
+        var (orchestrator, watchdog) = CreateHarness(policy);
+        await orchestrator.StartAsync(Profiles.Seat("winduo-seat1"));
+
+        // Client connects then disconnects while GPU stays permanently stuck allocated.
+        _gpu.ClientConnected = true;
+        _gpu.EncoderSessionActive = true;
+        await watchdog.RunCycleAsync();
+
+        _gpu.ClientConnected = false;
+        await watchdog.RunCycleAsync();
+
+        // Recycle 1: releases idle GPU.
+        _time.Advance(TimeSpan.FromSeconds(10));
+        var release1 = await watchdog.RunCycleAsync();
+        Assert.StartsWith("released-idle-gpu:", release1.Sessions[0].ActionTaken, StringComparison.Ordinal);
+
+        // Rearm after 2s cooldown.
+        _time.Advance(TimeSpan.FromSeconds(2));
+        var rearm1 = await watchdog.RunCycleAsync();
+        Assert.Equal("rearmed-streaming-host", rearm1.Sessions[0].ActionTaken);
+
+        // Simulate broken driver where fresh idle Sunshine still leaks GPU with no client connecting.
+        _gpu.EncoderSessionActive = true;
+        _time.Advance(TimeSpan.FromSeconds(10));
+        var limitCycle = await watchdog.RunCycleAsync();
+        Assert.Equal("idle-gpu-recycle-limit-faulted", limitCycle.Sessions[0].ActionTaken);
+        Assert.Equal(SessionState.Faulted, orchestrator.GetSession(InstanceName.Parse("winduo-seat1"))!.State);
     }
 
     [Fact]

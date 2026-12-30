@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
 
@@ -27,13 +28,63 @@ public sealed class SessionStartException : Exception
 }
 
 /// <summary>
+/// Exclusive per-instance execution scope passed to <see cref="SessionOrchestrator.ExecuteExclusiveAsync{T}"/>.
+/// Guarantees that watchdog decisions and lifecycle commands (<c>start</c>, <c>stop</c>, <c>recover</c>)
+/// for the same instance are serialized without re-entrant deadlocks.
+/// </summary>
+public sealed class SessionExclusiveScope
+{
+    private readonly SessionOrchestrator _orchestrator;
+    private readonly InstanceName _instance;
+
+    internal SessionExclusiveScope(SessionOrchestrator orchestrator, InstanceName instance)
+    {
+        _orchestrator = orchestrator;
+        _instance = instance;
+    }
+
+    public SessionRuntimeInfo? CurrentSession => _orchestrator.GetSession(_instance);
+
+    public SessionProfile? Profile => _orchestrator.GetProfile(_instance);
+
+    public Task<SessionRuntimeInfo> StartAsync(SessionProfile profile, CancellationToken cancellationToken = default) =>
+        _orchestrator.StartCoreAsync(profile, cancellationToken);
+
+    public Task StopAsync(CancellationToken cancellationToken = default) =>
+        _orchestrator.StopCoreAsync(_instance, cancellationToken);
+
+    public Task<SessionRuntimeInfo> RestartAsync(CancellationToken cancellationToken = default) =>
+        _orchestrator.RestartCoreAsync(_instance, cancellationToken);
+
+    public Task<ProcessStopOutcome> SuspendStreamingAsync(string reason, CancellationToken cancellationToken = default) =>
+        _orchestrator.SuspendStreamingCoreAsync(_instance, reason, cancellationToken);
+
+    public Task<SessionRuntimeInfo> RestartStreamingHostAsync(string reason, CancellationToken cancellationToken = default) =>
+        _orchestrator.RestartStreamingHostCoreAsync(_instance, reason, cancellationToken);
+
+    public void SetState(SessionState state, string? error = null) =>
+        _orchestrator.SetState(_instance, state, error);
+
+    public void ReportClientConnection(bool connected) =>
+        _orchestrator.ReportClientConnection(_instance, connected);
+
+    public void UpdateObservedDesktop(DesktopAccessState access, int? dpi) =>
+        _orchestrator.UpdateObservedDesktop(_instance, access, dpi);
+}
+
+/// <summary>
 /// Owns the lifecycle of every <c>winduo-*</c> instance:
 /// network → RDP client → Windows session → desktop-access check (#101) → DPI (#154) →
-/// streaming host → optional session hooks (controllers, #162). Every completed step registers a
-/// compensation so a failure rolls back cleanly in reverse order.
+/// streaming host → optional session hooks (controllers, #162).
+/// Every completed step registers a keyed compensation so failures roll back in reverse order,
+/// streaming-host restarts replace (rather than accumulate) the previous PID compensation,
+/// every process termination uses verified ownership checks, and all lifecycle mutations for
+/// an instance are serialized via a per-instance async gate.
 /// </summary>
 public sealed class SessionOrchestrator
 {
+    private const string StreamingHostCompensationKey = "streaming-host";
+
     private readonly PortAllocator _ports;
     private readonly ISessionPlatform _platform;
     private readonly IProcessRunner _processes;
@@ -47,6 +98,7 @@ public sealed class SessionOrchestrator
     private readonly IReadOnlyList<ISessionLifecycleHook> _hooks;
     private readonly Lock _sync = new();
     private readonly Dictionary<string, SessionEntry> _entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _instanceGates = new(StringComparer.OrdinalIgnoreCase);
 
     public SessionOrchestrator(
         PortAllocator ports,
@@ -100,7 +152,64 @@ public sealed class SessionOrchestrator
         }
     }
 
-    public async Task<SessionRuntimeInfo> StartAsync(SessionProfile profile, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Runs <paramref name="action"/> under the per-instance lifecycle lock, serialized with
+    /// <see cref="StartAsync"/>, <see cref="StopAsync"/>, <see cref="RestartAsync"/>,
+    /// <see cref="SuspendStreamingAsync"/>, and <see cref="RestartStreamingHostAsync"/>.
+    /// </summary>
+    public async Task<T> ExecuteExclusiveAsync<T>(
+        InstanceName instance,
+        Func<SessionExclusiveScope, CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        var gate = GetGate(instance);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            var scope = new SessionExclusiveScope(this, instance);
+            return await action(scope, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public Task<SessionRuntimeInfo> StartAsync(SessionProfile profile, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        var instance = InstanceName.Parse(profile.Name);
+        return ExecuteExclusiveAsync(instance, (scope, ct) => scope.StartAsync(profile, ct), cancellationToken);
+    }
+
+    public Task StopAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+        ExecuteExclusiveAsync(instance, async (scope, ct) =>
+        {
+            await scope.StopAsync(ct);
+            return true;
+        }, cancellationToken);
+
+    /// <summary>Full stop + start using the last known profile. Used by the CLI and the recovery engine.</summary>
+    public Task<SessionRuntimeInfo> RestartAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+        ExecuteExclusiveAsync(instance, (scope, ct) => scope.RestartAsync(ct), cancellationToken);
+
+    /// <summary>Stops only the streaming host process (frees the encoder/GPU) while keeping the Windows session alive.</summary>
+    public Task<ProcessStopOutcome> SuspendStreamingAsync(InstanceName instance, string reason, CancellationToken cancellationToken = default) =>
+        ExecuteExclusiveAsync(instance, (scope, ct) => scope.SuspendStreamingAsync(reason, ct), cancellationToken);
+
+    /// <summary>
+    /// Restarts only the streaming host process inside an already-running Windows session without
+    /// logging off the user session. Used by the GPU watchdog when Sunshine crashes, stalls, or
+    /// rearms after idle GPU release.
+    /// </summary>
+    public Task<SessionRuntimeInfo> RestartStreamingHostAsync(
+        InstanceName instance,
+        string reason,
+        CancellationToken cancellationToken = default) =>
+        ExecuteExclusiveAsync(instance, (scope, ct) => scope.RestartStreamingHostAsync(reason, ct), cancellationToken);
+
+    internal async Task<SessionRuntimeInfo> StartCoreAsync(SessionProfile profile, CancellationToken cancellationToken)
     {
         var instance = InstanceName.Parse(profile.Name);
         if (!_platform.IsSupportedOnCurrentOs)
@@ -121,14 +230,14 @@ public sealed class SessionOrchestrator
             _entries[instance.Value] = entry;
         }
 
-        var compensations = new Stack<(string Step, Func<Task> Undo)>();
+        var compensations = new List<CompensationStep>();
         string step = "allocate network";
         try
         {
             _journal.Record(instance.Value, SessionEventLevel.Info, "Starting session.");
 
             var network = _ports.Allocate(instance);
-            compensations.Push(("release network", () => { _ports.Release(instance); return Task.CompletedTask; }));
+            AddCompensation(compensations, "network", "release network", () => { _ports.Release(instance); return Task.CompletedTask; });
             entry.Network = network;
 
             step = "load credentials";
@@ -144,14 +253,14 @@ public sealed class SessionOrchestrator
             step = $"start {_rdp.DependencyName}";
             var rdpSpec = _rdp.BuildHeadlessConnectSpec(profile, network, _options.RdpClientExecutable, password);
             var rdpProcess = await _processes.StartAsync(rdpSpec, cancellationToken);
-            compensations.Push(("stop RDP client", () => _processes.StopAsync(rdpProcess.ProcessId, _options.ProcessStopTimeout, CancellationToken.None)));
-            entry.RdpClientProcessId = rdpProcess.ProcessId;
+            AddCompensation(compensations, "rdp-client", "stop RDP client", () => StopProcessVerifiedAsync(instance, rdpProcess, "stop RDP client", CancellationToken.None));
+            entry.RdpClientProcess = rdpProcess;
 
             step = "wait for Windows session";
             var handle = await _platform.EnsureSessionAsync(new SessionLaunchRequest(instance, profile, network), cancellationToken);
             if (_options.LogoffOnStop)
             {
-                compensations.Push(("log off session", () => _platform.LogoffSessionAsync(handle.WindowsSessionId, CancellationToken.None)));
+                AddCompensation(compensations, "logoff", "log off session", () => _platform.LogoffSessionAsync(handle.WindowsSessionId, CancellationToken.None));
             }
 
             entry.WindowsSessionId = handle.WindowsSessionId;
@@ -182,15 +291,19 @@ public sealed class SessionOrchestrator
             }
 
             var streamingProcess = await _processes.StartAsync(streamingSpec, cancellationToken);
-            compensations.Push(("stop streaming host", () => _processes.StopAsync(streamingProcess.ProcessId, _options.ProcessStopTimeout, CancellationToken.None)));
-            entry.StreamingHostProcessId = streamingProcess.ProcessId;
+            AddCompensation(
+                compensations,
+                StreamingHostCompensationKey,
+                "stop streaming host",
+                () => StopProcessVerifiedAsync(instance, streamingProcess, "stop streaming host", CancellationToken.None));
+            entry.StreamingHostProcess = streamingProcess;
 
             foreach (var hook in _hooks)
             {
                 step = $"hook {hook.Name}";
                 var context = new SessionHookContext(instance, profile, handle.WindowsSessionId, network);
                 await hook.OnSessionStartedAsync(context, cancellationToken);
-                compensations.Push(($"undo hook {hook.Name}", () => hook.OnSessionStoppingAsync(context, CancellationToken.None)));
+                AddCompensation(compensations, $"hook:{hook.Name}", $"undo hook {hook.Name}", () => hook.OnSessionStoppingAsync(context, CancellationToken.None));
             }
 
             lock (_sync)
@@ -224,10 +337,10 @@ public sealed class SessionOrchestrator
         }
     }
 
-    public async Task StopAsync(InstanceName instance, CancellationToken cancellationToken = default)
+    internal async Task StopCoreAsync(InstanceName instance, CancellationToken cancellationToken)
     {
         SessionEntry? entry;
-        Stack<(string Step, Func<Task> Undo)> compensations;
+        List<CompensationStep> compensations;
         lock (_sync)
         {
             if (!_entries.TryGetValue(instance.Value, out entry))
@@ -242,7 +355,7 @@ public sealed class SessionOrchestrator
 
             entry.State = SessionState.Stopping;
             compensations = entry.Compensations;
-            entry.Compensations = new();
+            entry.Compensations = [];
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -257,18 +370,16 @@ public sealed class SessionOrchestrator
         _journal.Record(instance.Value, SessionEventLevel.Info, "Stopped.");
     }
 
-    /// <summary>Full stop + start using the last known profile. Used by the CLI and the recovery engine.</summary>
-    public async Task<SessionRuntimeInfo> RestartAsync(InstanceName instance, CancellationToken cancellationToken = default)
+    internal async Task<SessionRuntimeInfo> RestartCoreAsync(InstanceName instance, CancellationToken cancellationToken)
     {
         var profile = GetProfile(instance) ?? throw new KeyNotFoundException($"Unknown instance '{instance}'.");
-        await StopAsync(instance, cancellationToken);
-        return await StartAsync(profile, cancellationToken);
+        await StopCoreAsync(instance, cancellationToken);
+        return await StartCoreAsync(profile, cancellationToken);
     }
 
-    /// <summary>Stops only the streaming host process (frees the encoder/GPU) while keeping the Windows session alive.</summary>
-    public async Task SuspendStreamingAsync(InstanceName instance, string reason, CancellationToken cancellationToken = default)
+    internal async Task<ProcessStopOutcome> SuspendStreamingCoreAsync(InstanceName instance, string reason, CancellationToken cancellationToken)
     {
-        int? pid;
+        ManagedProcessHandle? handle;
         lock (_sync)
         {
             if (!_entries.TryGetValue(instance.Value, out var entry))
@@ -276,35 +387,40 @@ public sealed class SessionOrchestrator
                 throw new KeyNotFoundException($"Unknown instance '{instance}'.");
             }
 
-            pid = entry.StreamingHostProcessId;
+            handle = entry.StreamingHostProcess;
         }
 
-        if (pid is int p)
+        if (handle is null)
         {
-            await _processes.StopAsync(p, _options.ProcessStopTimeout, cancellationToken);
-            lock (_sync)
-            {
-                if (_entries.TryGetValue(instance.Value, out var entry) && entry.StreamingHostProcessId == p)
-                {
-                    entry.StreamingHostProcessId = null;
-                }
-            }
+            return ProcessStopOutcome.AlreadyExited;
+        }
 
+        var outcome = await StopProcessVerifiedAsync(instance, handle, "suspend streaming host", cancellationToken);
+        lock (_sync)
+        {
+            if (_entries.TryGetValue(instance.Value, out var entry) &&
+                entry.StreamingHostProcess?.ProcessId == handle.ProcessId)
+            {
+                entry.StreamingHostProcess = null;
+                RemoveCompensation(entry.Compensations, StreamingHostCompensationKey);
+            }
+        }
+
+        if (outcome == ProcessStopOutcome.Stopped)
+        {
             _journal.Record(instance.Value, SessionEventLevel.Warning, $"Streaming host stopped: {reason}");
         }
+
+        return outcome;
     }
 
-    /// <summary>
-    /// Restarts only the streaming host process inside an already-running Windows session without
-    /// logging off the user session. Used by the GPU watchdog when Sunshine crashes or stalls.
-    /// </summary>
-    public async Task<SessionRuntimeInfo> RestartStreamingHostAsync(
+    internal async Task<SessionRuntimeInfo> RestartStreamingHostCoreAsync(
         InstanceName instance,
         string reason,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken)
     {
         SessionEntry entry;
-        int? oldPid;
+        ManagedProcessHandle? oldHandle;
         int sessionId;
         NetworkAllocation network;
         SessionProfile profile;
@@ -316,21 +432,36 @@ public sealed class SessionOrchestrator
                 throw new KeyNotFoundException($"Unknown instance '{instance}'.");
             }
 
+            if (entry.State is SessionState.Stopped or SessionState.Stopping)
+            {
+                throw new InvalidOperationException($"Cannot restart streaming host for '{instance}' while session is {entry.State}.");
+            }
+
             if (entry.WindowsSessionId is not int sid || entry.Network is null)
             {
                 throw new InvalidOperationException($"Cannot restart streaming host for '{instance}': Windows session or network allocation is missing.");
             }
 
-            oldPid = entry.StreamingHostProcessId;
+            oldHandle = entry.StreamingHostProcess;
             sessionId = sid;
             network = entry.Network;
             profile = entry.Profile;
             entry.State = SessionState.Recovering;
         }
 
-        if (oldPid is int pid)
+        if (oldHandle is not null)
         {
-            await _processes.StopAsync(pid, _options.ProcessStopTimeout, cancellationToken);
+            await StopProcessVerifiedAsync(instance, oldHandle, "stop previous streaming host", cancellationToken);
+            lock (_sync)
+            {
+                if (entry.StreamingHostProcess?.ProcessId == oldHandle.ProcessId)
+                {
+                    entry.StreamingHostProcess = null;
+                }
+
+                // Always remove the old PID compensation so StopAsync can never touch a reused PID.
+                RemoveCompensation(entry.Compensations, StreamingHostCompensationKey);
+            }
         }
 
         string configDir = Path.Combine(_options.StreamingHostConfigRoot, instance.Value);
@@ -343,10 +474,15 @@ public sealed class SessionOrchestrator
         var streamingProcess = await _processes.StartAsync(streamingSpec, cancellationToken);
         lock (_sync)
         {
-            entry.StreamingHostProcessId = streamingProcess.ProcessId;
+            entry.StreamingHostProcess = streamingProcess;
             entry.State = SessionState.Running;
             entry.LastError = null;
-            entry.Compensations.Push(("stop streaming host", () => _processes.StopAsync(streamingProcess.ProcessId, _options.ProcessStopTimeout, CancellationToken.None)));
+            RemoveCompensation(entry.Compensations, StreamingHostCompensationKey);
+            AddCompensation(
+                entry.Compensations,
+                StreamingHostCompensationKey,
+                "stop streaming host",
+                () => StopProcessVerifiedAsync(instance, streamingProcess, "stop streaming host", CancellationToken.None));
         }
 
         _journal.Record(instance.Value, SessionEventLevel.Info, $"Streaming host restarted (PID {streamingProcess.ProcessId}): {reason}");
@@ -396,6 +532,27 @@ public sealed class SessionOrchestrator
                 entry.ActiveDpi = dpi;
             }
         }
+    }
+
+    private SemaphoreSlim GetGate(InstanceName instance) =>
+        _instanceGates.GetOrAdd(instance.Value, _ => new SemaphoreSlim(1, 1));
+
+    private async Task<ProcessStopOutcome> StopProcessVerifiedAsync(
+        InstanceName instance,
+        ManagedProcessHandle handle,
+        string stepName,
+        CancellationToken cancellationToken)
+    {
+        var outcome = await _processes.StopVerifiedAsync(handle, _options.ProcessStopTimeout, cancellationToken);
+        if (outcome == ProcessStopOutcome.RefusedOwnershipMismatch)
+        {
+            _journal.Record(
+                instance.Value,
+                SessionEventLevel.Warning,
+                $"Refused '{stepName}' for PID {handle.ProcessId}: process ownership check failed (possible PID reuse).");
+        }
+
+        return outcome;
     }
 
     private async Task ApplyDpiPolicyAsync(SessionEntry entry, int sessionId, CancellationToken cancellationToken)
@@ -448,10 +605,11 @@ public sealed class SessionOrchestrator
         entry.ActiveDpi = observed;
     }
 
-    private async Task RunCompensationsAsync(InstanceName instance, Stack<(string Step, Func<Task> Undo)> compensations)
+    private async Task RunCompensationsAsync(InstanceName instance, List<CompensationStep> compensations)
     {
-        while (compensations.TryPop(out var c))
+        for (int i = compensations.Count - 1; i >= 0; i--)
         {
+            var c = compensations[i];
             try
             {
                 await c.Undo();
@@ -465,6 +623,17 @@ public sealed class SessionOrchestrator
         }
     }
 
+    private static void AddCompensation(List<CompensationStep> list, string key, string step, Func<Task> undo)
+    {
+        RemoveCompensation(list, key);
+        list.Add(new CompensationStep(key, step, undo));
+    }
+
+    private static void RemoveCompensation(List<CompensationStep> list, string key) =>
+        list.RemoveAll(c => string.Equals(c.Key, key, StringComparison.Ordinal));
+
+    private sealed record CompensationStep(string Key, string Step, Func<Task> Undo);
+
     private sealed class SessionEntry(InstanceName instance, SessionProfile profile)
     {
         public InstanceName Instance { get; } = instance;
@@ -472,8 +641,8 @@ public sealed class SessionOrchestrator
         public SessionState State { get; set; }
         public NetworkAllocation? Network { get; set; }
         public int? WindowsSessionId { get; set; }
-        public int? RdpClientProcessId { get; set; }
-        public int? StreamingHostProcessId { get; set; }
+        public ManagedProcessHandle? RdpClientProcess { get; set; }
+        public ManagedProcessHandle? StreamingHostProcess { get; set; }
         public DesktopAccessState DesktopAccess { get; set; } = DesktopAccessState.Disconnected;
         public SessionIntegrityLevel AgentIntegrity { get; set; }
         public int? ActiveDpi { get; set; }
@@ -481,22 +650,22 @@ public sealed class SessionOrchestrator
         public DateTimeOffset? StartedAtUtc { get; set; }
         public DateTimeOffset? LastClientDisconnectUtc { get; set; }
         public string? LastError { get; set; }
-        public Stack<(string Step, Func<Task> Undo)> Compensations { get; set; } = new();
+        public List<CompensationStep> Compensations { get; set; } = [];
 
         public void ResetRuntime()
         {
             Network = null;
             WindowsSessionId = null;
-            RdpClientProcessId = null;
-            StreamingHostProcessId = null;
+            RdpClientProcess = null;
+            StreamingHostProcess = null;
             DesktopAccess = DesktopAccessState.Disconnected;
             ClientConnected = false;
             StartedAtUtc = null;
-            Compensations = new();
+            Compensations = [];
         }
 
         public SessionRuntimeInfo Snapshot() => new(
-            Instance.Value, State, WindowsSessionId, Network, RdpClientProcessId, StreamingHostProcessId,
+            Instance.Value, State, WindowsSessionId, Network, RdpClientProcess?.ProcessId, StreamingHostProcess?.ProcessId,
             DesktopAccess, AgentIntegrity, ActiveDpi, ClientConnected, StartedAtUtc, LastClientDisconnectUtc, LastError);
     }
 }

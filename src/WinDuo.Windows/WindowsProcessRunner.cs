@@ -65,7 +65,14 @@ public sealed class WindowsProcessRunner : IProcessRunner
             process.StandardInput.Close();
         }
 
-        return new ManagedProcessHandle(process.Id, spec.ExecutablePath, DateTimeOffset.UtcNow);
+        DateTimeOffset startedAt = TryReadStartTimeUtc(process) ?? DateTimeOffset.UtcNow;
+        int? trackedSessionId = spec.TargetWindowsSessionId;
+        if (WindowsNativeMethods.ProcessIdToSessionId(unchecked((uint)process.Id), out uint actualSid))
+        {
+            trackedSessionId = checked((int)actualSid);
+        }
+
+        return new ManagedProcessHandle(process.Id, spec.ExecutablePath, startedAt, trackedSessionId);
     }
 
     public Task<bool> IsRunningAsync(int processId, CancellationToken cancellationToken = default)
@@ -116,6 +123,91 @@ public sealed class WindowsProcessRunner : IProcessRunner
         catch (ArgumentException)
         {
             // Already exited.
+        }
+    }
+
+    public async Task<ProcessStopOutcome> StopVerifiedAsync(
+        ManagedProcessHandle expectedProcess,
+        TimeSpan gracefulTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureWindows();
+        ArgumentNullException.ThrowIfNull(expectedProcess);
+
+        if (expectedProcess.ProcessId <= 0)
+        {
+            return ProcessStopOutcome.RefusedOwnershipMismatch;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById(expectedProcess.ProcessId);
+            if (process.HasExited)
+            {
+                return ProcessStopOutcome.AlreadyExited;
+            }
+
+            if (expectedProcess.WindowsSessionId is int expectedSid)
+            {
+                if (!WindowsNativeMethods.ProcessIdToSessionId(unchecked((uint)expectedProcess.ProcessId), out uint actualSid) ||
+                    actualSid != (uint)expectedSid)
+                {
+                    return ProcessStopOutcome.RefusedOwnershipMismatch;
+                }
+            }
+
+            string expectedName = Path.GetFileNameWithoutExtension(expectedProcess.ExecutablePath);
+            if (!string.IsNullOrWhiteSpace(expectedName) &&
+                !string.Equals(process.ProcessName, expectedName, StringComparison.OrdinalIgnoreCase))
+            {
+                return ProcessStopOutcome.RefusedOwnershipMismatch;
+            }
+
+            DateTimeOffset? actualStart = TryReadStartTimeUtc(process);
+            if (actualStart is DateTimeOffset start &&
+                expectedProcess.StartedAtUtc != DateTimeOffset.UnixEpoch &&
+                Math.Abs((start - expectedProcess.StartedAtUtc).TotalSeconds) > 2.0)
+            {
+                return ProcessStopOutcome.RefusedOwnershipMismatch;
+            }
+
+            try
+            {
+                process.CloseMainWindow();
+            }
+            catch (InvalidOperationException)
+            {
+                // Headless process without a message loop.
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(gracefulTimeout);
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            return ProcessStopOutcome.Stopped;
+        }
+        catch (ArgumentException)
+        {
+            return ProcessStopOutcome.AlreadyExited;
+        }
+    }
+
+    private static DateTimeOffset? TryReadStartTimeUtc(Process process)
+    {
+        try
+        {
+            return new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+            return null;
         }
     }
 
@@ -185,13 +277,17 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
             try
             {
-                if (spec.ProcessorAffinityMask is long mask && mask > 0)
+                DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+                using (var p = Process.GetProcessById(procInfo.ProcessId))
                 {
-                    using var p = Process.GetProcessById(procInfo.ProcessId);
-                    p.ProcessorAffinity = checked((IntPtr)mask);
+                    startedAt = TryReadStartTimeUtc(p) ?? startedAt;
+                    if (spec.ProcessorAffinityMask is long mask && mask > 0)
+                    {
+                        p.ProcessorAffinity = checked((IntPtr)mask);
+                    }
                 }
 
-                return new ManagedProcessHandle(procInfo.ProcessId, spec.ExecutablePath, DateTimeOffset.UtcNow);
+                return new ManagedProcessHandle(procInfo.ProcessId, spec.ExecutablePath, startedAt, sessionId);
             }
             finally
             {

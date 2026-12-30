@@ -16,9 +16,11 @@ public sealed record WatchdogCycleSummary(
     IReadOnlyList<WatchdogSessionOutcome> Sessions);
 
 /// <summary>
-/// Orchestrates periodic health checks, idle GPU cleanup, DPI normalization checks, and bounded
-/// recovery for WinDuo-managed sessions. Strictly enforces <see cref="WatchdogOwnershipGuard"/>
-/// so it never touches processes or Windows sessions that WinDuo did not create.
+/// Orchestrates periodic health checks, idle GPU release-and-rearm, DPI normalization checks, and
+/// bounded recovery for WinDuo-managed sessions.
+/// Strictly enforces <see cref="WatchdogOwnershipGuard"/> and serializes every state mutation with
+/// <c>start</c>/<c>stop</c>/<c>recover</c> via <see cref="SessionOrchestrator.ExecuteExclusiveAsync{T}"/>,
+/// re-evaluating live session state before acting so a manual <c>stop</c> always wins.
 /// </summary>
 public sealed class GpuWatchdogEngine(
     SessionOrchestrator orchestrator,
@@ -68,75 +70,122 @@ public sealed class GpuWatchdogEngine(
                 continue;
             }
 
-            var outcome = await InspectAndActAsync(instance, session, profile, cancellationToken);
-            outcomes.Add(outcome);
+            var outcome = await InspectAndActAsync(instance, session, cancellationToken);
+            if (outcome is not null)
+            {
+                outcomes.Add(outcome);
+            }
         }
 
         return new WatchdogCycleSummary(_time.GetUtcNow(), outcomes);
     }
 
-    private async Task<WatchdogSessionOutcome> InspectAndActAsync(
+    private async Task<WatchdogSessionOutcome?> InspectAndActAsync(
         InstanceName instance,
-        SessionRuntimeInfo session,
-        SessionProfile profile,
+        SessionRuntimeInfo observedSession,
         CancellationToken cancellationToken)
     {
-        DateTimeOffset now = _time.GetUtcNow();
+        DateTimeOffset probeTime = _time.GetUtcNow();
 
-        // 1. Check liveness of WinDuo-owned processes only.
-        bool? rdpAlive = session.RdpClientProcessId is int rdpPid && WatchdogOwnershipGuard.CanTerminateProcess(session, rdpPid)
+        // 1. Read-only probes (performed outside the per-instance lock so slow OS probes never block 'stop').
+        bool? rdpAlive = observedSession.RdpClientProcessId is int rdpPid &&
+                         WatchdogOwnershipGuard.CanTerminateProcess(observedSession, rdpPid)
             ? await processRunner.IsRunningAsync(rdpPid, cancellationToken)
             : null;
 
-        bool? streamingAlive = session.StreamingHostProcessId is int streamPid && WatchdogOwnershipGuard.CanTerminateProcess(session, streamPid)
+        bool? streamingAlive = observedSession.StreamingHostProcessId is int streamPid &&
+                               WatchdogOwnershipGuard.CanTerminateProcess(observedSession, streamPid)
             ? await processRunner.IsRunningAsync(streamPid, cancellationToken)
             : null;
 
-        // 2. Query desktop access and DPI for WinDuo-owned session only.
-        DesktopAccessState desktopAccess = session.DesktopAccess;
-        int? observedDpi = session.ActiveDpiScalePercent;
-        if (session.WindowsSessionId is int sid && WatchdogOwnershipGuard.CanLogoffSession(session, sid))
+        DesktopAccessState desktopAccess = observedSession.DesktopAccess;
+        int? observedDpi = observedSession.ActiveDpiScalePercent;
+        if (observedSession.WindowsSessionId is int sid && WatchdogOwnershipGuard.CanLogoffSession(observedSession, sid))
         {
             desktopAccess = await platform.QueryDesktopAccessAsync(sid, cancellationToken);
             observedDpi = await platform.QueryDpiScaleAsync(sid, cancellationToken);
-            orchestrator.UpdateObservedDesktop(instance, desktopAccess, observedDpi);
         }
 
-        // 3. Sample GPU telemetry (honest handling if not implemented or unsupported).
-        GpuSessionTelemetry telemetry = await SampleGpuSafeAsync(session, now, cancellationToken);
-        if (telemetry.ClientConnected is bool connected)
+        GpuSessionTelemetry telemetry = await SampleGpuSafeAsync(observedSession, probeTime, cancellationToken);
+
+        // 2. Acquire the per-instance lifecycle lock, re-evaluate live state, and act atomically.
+        return await orchestrator.ExecuteExclusiveAsync<WatchdogSessionOutcome?>(instance, async (scope, ct) =>
         {
-            orchestrator.ReportClientConnection(instance, connected);
-            if (connected)
+            var live = scope.CurrentSession;
+            var liveProfile = scope.Profile;
+
+            // Re-evaluate state under the lock: if a manual stop/start/recover happened during probing,
+            // abort immediately without overwriting the manual action.
+            if (live is null ||
+                liveProfile is null ||
+                live.State is SessionState.Stopped or SessionState.Stopping or SessionState.Starting or SessionState.Faulted)
             {
-                _recovery.ClearIdleGpuSuspension(instance.Value);
+                if (live?.State == SessionState.Stopped)
+                {
+                    _recovery.Reset(instance.Value);
+                }
+
+                return new WatchdogSessionOutcome(
+                    instance.Value,
+                    SessionHealthStatus.Healthy,
+                    WatchdogRecommendedAction.None,
+                    "aborted-state-changed",
+                    [$"Session state changed to {live?.State.ToString() ?? "missing"} during watchdog cycle; skipping action."]);
             }
 
-            // Refresh snapshot so LastClientDisconnectUtc reflects the updated connection transition.
-            session = orchestrator.GetSession(instance) ?? session;
-        }
+            if (live.StartedAtUtc != observedSession.StartedAtUtc)
+            {
+                return new WatchdogSessionOutcome(
+                    instance.Value,
+                    SessionHealthStatus.Healthy,
+                    WatchdogRecommendedAction.None,
+                    "aborted-session-replaced",
+                    ["Session was restarted or replaced during watchdog cycle; skipping stale probe."]);
+            }
 
-        bool suspendedForIdleGpu = _recovery.IsStreamingSuspendedForIdleGpu(instance.Value);
-        var observation = new SessionHealthObservation(
-            Session: session,
-            Profile: profile,
-            RdpProcessAlive: rdpAlive,
-            StreamingHostAlive: streamingAlive,
-            DesktopAccess: desktopAccess,
-            ObservedDpiScalePercent: observedDpi,
-            Telemetry: telemetry,
-            StreamingIntentionallySuspended: suspendedForIdleGpu,
-            ObservedAtUtc: now);
+            DateTimeOffset now = _time.GetUtcNow();
 
-        var report = SessionHealthEvaluator.Evaluate(observation, _policy);
-        string actionTaken = await ExecuteActionAsync(instance, session, report, now, cancellationToken);
+            if (live.WindowsSessionId is int liveSid && liveSid == observedSession.WindowsSessionId)
+            {
+                scope.UpdateObservedDesktop(desktopAccess, observedDpi);
+            }
 
-        return new WatchdogSessionOutcome(
-            instance.Value,
-            report.Status,
-            report.RecommendedAction,
-            actionTaken,
-            report.Findings);
+            if (telemetry.ClientConnected is bool connected)
+            {
+                scope.ReportClientConnection(connected);
+                if (connected)
+                {
+                    _recovery.RecordClientConnected(instance.Value);
+                }
+
+                live = scope.CurrentSession ?? live;
+            }
+
+            bool suspendedForIdleGpu = _recovery.IsStreamingSuspendedForIdleGpu(instance.Value);
+            bool readyToRearm = _recovery.IsReadyToRearmStreamingHost(instance.Value, now);
+
+            var observation = new SessionHealthObservation(
+                Session: live,
+                Profile: liveProfile,
+                RdpProcessAlive: rdpAlive,
+                StreamingHostAlive: streamingAlive,
+                DesktopAccess: desktopAccess,
+                ObservedDpiScalePercent: observedDpi,
+                Telemetry: telemetry,
+                StreamingIntentionallySuspended: suspendedForIdleGpu,
+                ObservedAtUtc: now,
+                ReadyToRearmStreamingHost: readyToRearm);
+
+            var report = SessionHealthEvaluator.Evaluate(observation, _policy);
+            string actionTaken = await ExecuteActionAsync(instance, scope, live, report, now, ct);
+
+            return new WatchdogSessionOutcome(
+                instance.Value,
+                report.Status,
+                report.RecommendedAction,
+                actionTaken,
+                report.Findings);
+        }, cancellationToken);
     }
 
     private async Task<GpuSessionTelemetry> SampleGpuSafeAsync(
@@ -167,6 +216,7 @@ public sealed class GpuWatchdogEngine(
 
     private async Task<string> ExecuteActionAsync(
         InstanceName instance,
+        SessionExclusiveScope scope,
         SessionRuntimeInfo session,
         SessionHealthReport report,
         DateTimeOffset now,
@@ -187,14 +237,14 @@ public sealed class GpuWatchdogEngine(
                     _recovery.RecordHealthySample(instance.Value, now);
                     if (session.State == SessionState.Degraded && !_recovery.IsStreamingSuspendedForIdleGpu(instance.Value))
                     {
-                        orchestrator.SetState(instance, SessionState.Running);
+                        scope.SetState(SessionState.Running);
                     }
                 }
 
                 return "none";
 
             case WatchdogRecommendedAction.HoldForDesktopUnlock:
-                orchestrator.SetState(instance, SessionState.Degraded, FirstFindingOrNull(report.Findings));
+                scope.SetState(SessionState.Degraded, FirstFindingOrNull(report.Findings));
                 journal.Record(instance.Value, SessionEventLevel.Warning, FirstFinding(report.Findings, "Desktop locked; holding recovery (#101)."));
                 return "held-desktop-lock";
 
@@ -203,14 +253,18 @@ public sealed class GpuWatchdogEngine(
                 return "paused-secure-desktop";
 
             case WatchdogRecommendedAction.NormalizeDpi:
-                return await HandleDpiDriftAsync(instance, session, report, cancellationToken);
+                return await HandleDpiDriftAsync(instance, scope, session, report, cancellationToken);
 
             case WatchdogRecommendedAction.ReleaseIdleGpu:
-                return await HandleIdleGpuReleaseAsync(instance, session, report, now, cancellationToken);
+                return await HandleIdleGpuReleaseAsync(instance, scope, session, report, now, cancellationToken);
+
+            case WatchdogRecommendedAction.RearmStreamingHost:
+                return await HandleRearmStreamingHostAsync(instance, scope, report, cancellationToken);
 
             case WatchdogRecommendedAction.RestartStreamingHost:
                 return await HandleBoundedRecoveryAsync(
                     instance,
+                    scope,
                     report,
                     now,
                     isFullRecovery: false,
@@ -219,6 +273,7 @@ public sealed class GpuWatchdogEngine(
             case WatchdogRecommendedAction.FullSessionRecovery:
                 return await HandleBoundedRecoveryAsync(
                     instance,
+                    scope,
                     report,
                     now,
                     isFullRecovery: true,
@@ -231,6 +286,7 @@ public sealed class GpuWatchdogEngine(
 
     private async Task<string> HandleIdleGpuReleaseAsync(
         InstanceName instance,
+        SessionExclusiveScope scope,
         SessionRuntimeInfo session,
         SessionHealthReport report,
         DateTimeOffset now,
@@ -238,10 +294,23 @@ public sealed class GpuWatchdogEngine(
     {
         string reason = FirstFinding(report.Findings, "Idle GPU/encoder allocated after client disconnect.");
 
-        // Only stop the WinDuo-tracked streaming host PID.
+        if (_recovery.HasExceededIdleGpuRecycleLimit(instance.Value))
+        {
+            if (session.StreamingHostProcessId is int limitPid && WatchdogOwnershipGuard.CanTerminateProcess(session, limitPid))
+            {
+                await scope.SuspendStreamingAsync(reason, cancellationToken);
+            }
+
+            string faultMsg = $"GPU remained allocated across {_policy.MaxIdleGpuRecyclesWithoutClient} consecutive idle recycles without a client connection; holding streaming stopped.";
+            scope.SetState(SessionState.Faulted, faultMsg);
+            journal.Record(instance.Value, SessionEventLevel.Error, faultMsg);
+            return "idle-gpu-recycle-limit-faulted";
+        }
+
+        // Stop ONLY the verified WinDuo-owned streaming host PID (with ownership verification + compensation cleanup).
         if (session.StreamingHostProcessId is int pid && WatchdogOwnershipGuard.CanTerminateProcess(session, pid))
         {
-            await orchestrator.SuspendStreamingAsync(instance, reason, cancellationToken);
+            await scope.SuspendStreamingAsync(reason, cancellationToken);
         }
 
         GpuResourceReleaseResult releaseResult;
@@ -255,17 +324,41 @@ public sealed class GpuWatchdogEngine(
         }
 
         _recovery.RecordIdleGpuRelease(instance.Value, now);
-        orchestrator.SetState(instance, SessionState.Degraded, $"Idle GPU released: {reason}");
+        scope.SetState(SessionState.Degraded, $"Idle GPU released; rearming streaming host after {_policy.EffectiveIdleGpuRearmDelay.TotalSeconds:0.#}s cooldown.");
         journal.Record(
             instance.Value,
             SessionEventLevel.Warning,
-            $"Idle GPU cleanup executed ({releaseResult.Outcome}): {releaseResult.Note ?? reason}");
+            $"Idle GPU cleanup executed ({releaseResult.Outcome}); streaming host will rearm automatically after cooldown: {releaseResult.Note ?? reason}");
 
         return $"released-idle-gpu:{releaseResult.Outcome}";
     }
 
+    private async Task<string> HandleRearmStreamingHostAsync(
+        InstanceName instance,
+        SessionExclusiveScope scope,
+        SessionHealthReport report,
+        CancellationToken cancellationToken)
+    {
+        string reason = FirstFinding(report.Findings, "Rearming streaming host after idle GPU release.");
+        try
+        {
+            await scope.RestartStreamingHostAsync(reason, cancellationToken);
+            _recovery.RecordStreamingRearmed(instance.Value);
+            return "rearmed-streaming-host";
+        }
+#pragma warning disable CA1031 // Rearm failure must not crash the watchdog loop.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            scope.SetState(SessionState.Degraded, $"Failed to rearm streaming host: {ex.Message}");
+            journal.Record(instance.Value, SessionEventLevel.Error, $"Failed to rearm streaming host after idle GPU release: {ex.Message}");
+            return "rearm-failed";
+        }
+    }
+
     private async Task<string> HandleDpiDriftAsync(
         InstanceName instance,
+        SessionExclusiveScope scope,
         SessionRuntimeInfo session,
         SessionHealthReport report,
         CancellationToken cancellationToken)
@@ -281,7 +374,7 @@ public sealed class GpuWatchdogEngine(
         if (result.Outcome == DpiNormalizationOutcome.Applied)
         {
             int? updatedDpi = await platform.QueryDpiScaleAsync(sid, cancellationToken);
-            orchestrator.UpdateObservedDesktop(instance, session.DesktopAccess, updatedDpi);
+            scope.UpdateObservedDesktop(session.DesktopAccess, updatedDpi);
             journal.Record(instance.Value, SessionEventLevel.Info, $"Watchdog normalized session {sid} DPI to {updatedDpi ?? targetDpi}% (#154).");
             return "dpi-normalized";
         }
@@ -299,6 +392,7 @@ public sealed class GpuWatchdogEngine(
 
     private async Task<string> HandleBoundedRecoveryAsync(
         InstanceName instance,
+        SessionExclusiveScope scope,
         SessionHealthReport report,
         DateTimeOffset now,
         bool isFullRecovery,
@@ -310,32 +404,32 @@ public sealed class GpuWatchdogEngine(
         if (gate == RecoveryGateDecision.ExhaustedMarkFaulted)
         {
             string faultMsg = $"Exceeded max consecutive recoveries ({_policy.MaxConsecutiveRecoveries}): {reason}";
-            orchestrator.SetState(instance, SessionState.Faulted, faultMsg);
+            scope.SetState(SessionState.Faulted, faultMsg);
             journal.Record(instance.Value, SessionEventLevel.Error, faultMsg);
             return "marked-faulted";
         }
 
         if (gate == RecoveryGateDecision.WaitForBackoff)
         {
-            orchestrator.SetState(instance, SessionState.Degraded, $"Waiting for recovery backoff: {reason}");
+            scope.SetState(SessionState.Degraded, $"Waiting for recovery backoff: {reason}");
             return "backoff-wait";
         }
 
         _recovery.RecordRecoveryAttempt(instance.Value, now);
-        orchestrator.SetState(instance, SessionState.Recovering, reason);
+        scope.SetState(SessionState.Recovering, reason);
 
         try
         {
             if (isFullRecovery)
             {
                 journal.Record(instance.Value, SessionEventLevel.Warning, $"Watchdog triggering full session recovery: {reason}");
-                await orchestrator.RestartAsync(instance, cancellationToken);
+                await scope.RestartAsync(cancellationToken);
                 return "recovered-full-session";
             }
             else
             {
                 journal.Record(instance.Value, SessionEventLevel.Warning, $"Watchdog restarting streaming host: {reason}");
-                await orchestrator.RestartStreamingHostAsync(instance, reason, cancellationToken);
+                await scope.RestartStreamingHostAsync(reason, cancellationToken);
                 return "restarted-streaming-host";
             }
         }
@@ -346,11 +440,11 @@ public sealed class GpuWatchdogEngine(
             journal.Record(instance.Value, SessionEventLevel.Error, $"Watchdog recovery attempt failed: {ex.Message}");
             if (_recovery.CanAttemptRecovery(instance.Value, now) == RecoveryGateDecision.ExhaustedMarkFaulted)
             {
-                orchestrator.SetState(instance, SessionState.Faulted, $"Recovery failed and max retries reached: {ex.Message}");
+                scope.SetState(SessionState.Faulted, $"Recovery failed and max retries reached: {ex.Message}");
                 return "recovery-failed-faulted";
             }
 
-            orchestrator.SetState(instance, SessionState.Degraded, $"Recovery attempt failed: {ex.Message}");
+            scope.SetState(SessionState.Degraded, $"Recovery attempt failed: {ex.Message}");
             return "recovery-failed";
         }
     }
