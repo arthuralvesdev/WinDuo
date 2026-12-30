@@ -48,6 +48,15 @@ public sealed class AudioSessionHook(IAudioSessionRouter router, SessionEventJou
             SessionEndpointTag: $"winduo-audio-{context.Instance.Value}-s{context.WindowsSessionId}");
 
         var handle = await router.EstablishAsync(plan, cancellationToken);
+        if (handle.Status == AudioRoutingStatus.NotImplemented)
+        {
+            journal.Record(
+                context.Instance.Value,
+                SessionEventLevel.Warning,
+                $"Per-session audio isolation is not implemented on this platform ({handle.Note ?? plan.SessionEndpointTag}).");
+            return;
+        }
+
         lock (_sync)
         {
             _handles[context.Instance.Value] = handle;

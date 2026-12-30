@@ -48,9 +48,20 @@ public sealed record SessionLaunchRequest(
 public sealed record WindowsSessionHandle(
     int WindowsSessionId,
     string AccountName,
-    string ProfilePath,
+    string? ProfilePath,
     DesktopAccessState DesktopAccess,
     SessionIntegrityLevel AgentIntegrity);
+
+public enum DpiNormalizationOutcome
+{
+    Applied = 0,
+    NotImplemented = 1,
+    Failed = 2
+}
+
+public sealed record DpiNormalizationResult(
+    DpiNormalizationOutcome Outcome,
+    string? Note = null);
 
 public interface ISessionPlatform
 {
@@ -60,8 +71,11 @@ public interface ISessionPlatform
     Task<WindowsSessionHandle> EnsureSessionAsync(SessionLaunchRequest request, CancellationToken cancellationToken = default);
 
     Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default);
-    Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default);
-    Task NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default);
+
+    /// <summary>Returns the session's active DPI scale percent, or <c>null</c> when it cannot be read.</summary>
+    Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default);
+
+    Task<DpiNormalizationResult> NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default);
     Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default);
 }
 
@@ -70,6 +84,15 @@ public interface ICredentialStore
 {
     Task<SensitiveString> GetOrCreatePasswordAsync(string accountName, CancellationToken cancellationToken = default);
     Task DeleteAsync(string accountName, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Creates or updates WinDuo-owned <c>winduo-*</c> local Windows accounts and ensures membership in
+/// Remote Desktop Users. Refuses to touch any account not created by WinDuo.
+/// </summary>
+public interface IWindowsAccountManager
+{
+    Task EnsureManagedAccountAsync(InstanceName instance, SensitiveString password, CancellationToken cancellationToken = default);
 }
 
 public interface IHostProbe

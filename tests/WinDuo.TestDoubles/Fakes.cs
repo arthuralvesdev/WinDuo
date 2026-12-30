@@ -65,9 +65,10 @@ public sealed class FakeSessionPlatform : ISessionPlatform
     public bool IsSupportedOnCurrentOs { get; set; } = true;
     public DesktopAccessState DesktopAccess { get; set; } = DesktopAccessState.Accessible;
     public SessionIntegrityLevel AgentIntegrity { get; set; } = SessionIntegrityLevel.SystemService;
-    public ConcurrentDictionary<int, int> DpiBySession { get; } = new();
-    public int InitialDpi { get; set; } = 100;
+    public ConcurrentDictionary<int, int?> DpiBySession { get; } = new();
+    public int? InitialDpi { get; set; } = 100;
     public bool DpiNormalizationSticks { get; set; } = true;
+    public DpiNormalizationOutcome NormalizationOutcome { get; set; } = DpiNormalizationOutcome.Applied;
     public bool FailEnsureSession { get; set; }
     public List<int> LoggedOff { get; } = [];
     public List<(int Session, int Dpi)> Normalizations { get; } = [];
@@ -86,17 +87,17 @@ public sealed class FakeSessionPlatform : ISessionPlatform
 
     public Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default) => Task.FromResult(DesktopAccess);
 
-    public Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default) => Task.FromResult(DpiBySession.GetValueOrDefault(windowsSessionId, InitialDpi));
+    public Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default) => Task.FromResult(DpiBySession.GetValueOrDefault(windowsSessionId, InitialDpi));
 
-    public Task NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default)
+    public Task<DpiNormalizationResult> NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default)
     {
         Normalizations.Add((windowsSessionId, targetDpiScalePercent));
-        if (DpiNormalizationSticks)
+        if (NormalizationOutcome == DpiNormalizationOutcome.Applied && DpiNormalizationSticks)
         {
             DpiBySession[windowsSessionId] = targetDpiScalePercent;
         }
 
-        return Task.CompletedTask;
+        return Task.FromResult(new DpiNormalizationResult(NormalizationOutcome));
     }
 
     public Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default)
@@ -150,18 +151,36 @@ public sealed class FakeStreamingHost : IStreamingHostAdapter
 
 public sealed class FakeAudioSessionRouter : IAudioSessionRouter
 {
+    public AudioRoutingStatus StatusToReturn { get; set; } = AudioRoutingStatus.Active;
     public List<AudioRoutingPlan> Established { get; } = [];
     public List<AudioRoutingHandle> TornDown { get; } = [];
 
     public Task<AudioRoutingHandle> EstablishAsync(AudioRoutingPlan plan, CancellationToken cancellationToken = default)
     {
         Established.Add(plan);
-        return Task.FromResult(new AudioRoutingHandle($"audio-{Established.Count}", plan, DateTimeOffset.UnixEpoch));
+        return Task.FromResult(new AudioRoutingHandle($"audio-{Established.Count}", plan, DateTimeOffset.UnixEpoch, StatusToReturn));
     }
 
     public Task TeardownAsync(AudioRoutingHandle handle, CancellationToken cancellationToken = default)
     {
         TornDown.Add(handle);
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class FakeWindowsAccountManager : IWindowsAccountManager
+{
+    public List<string> EnsuredAccounts { get; } = [];
+    public Func<string, bool>? RefuseAccount { get; set; }
+
+    public Task EnsureManagedAccountAsync(InstanceName instance, SensitiveString password, CancellationToken cancellationToken = default)
+    {
+        if (RefuseAccount?.Invoke(instance.Value) == true)
+        {
+            throw new InvalidOperationException($"Refusing foreign account '{instance.Value}'.");
+        }
+
+        EnsuredAccounts.Add(instance.Value);
         return Task.CompletedTask;
     }
 }

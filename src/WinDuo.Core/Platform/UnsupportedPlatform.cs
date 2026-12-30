@@ -17,9 +17,9 @@ public sealed class UnsupportedSessionPlatform : ISessionPlatform
 
     public Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
-    public Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+    public Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
-    public Task NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+    public Task<DpiNormalizationResult> NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
     public Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 }
@@ -31,6 +31,13 @@ public sealed class UnsupportedCredentialStore : ICredentialStore
     public Task<SensitiveString> GetOrCreatePasswordAsync(string accountName, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 
     public Task DeleteAsync(string accountName, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
+}
+
+public sealed class UnsupportedWindowsAccountManager : IWindowsAccountManager
+{
+    private const string Message = "Local Windows account provisioning is only supported on Windows 11.";
+
+    public Task EnsureManagedAccountAsync(InstanceName instance, SensitiveString password, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 }
 
 public sealed class UnsupportedProcessRunner : IProcessRunner

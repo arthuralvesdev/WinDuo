@@ -186,11 +186,14 @@ public sealed class DpiPolicyCheck : IDiagnosticCheck
             }
         }
 
-        foreach (var display in context.Capabilities.Displays)
+        if (context.Capabilities.Displays is not null)
         {
-            if (display.DpiScalePercent >= 150)
+            foreach (var display in context.Capabilities.Displays)
             {
-                risky.Add($"Host display '{display.DeviceName}' is at {display.DpiScalePercent}% scaling (risk of #154 black screen).");
+                if (display.DpiScalePercent >= 150)
+                {
+                    risky.Add($"Host display '{display.DeviceName}' is at {display.DpiScalePercent}% scaling (risk of #154 black screen).");
+                }
             }
         }
 
@@ -201,6 +204,14 @@ public sealed class DpiPolicyCheck : IDiagnosticCheck
                 $"Detected {risky.Count} DPI scaling risk(s) related to issue #154.",
                 "Enable NormalizeDpiOnStart = true and use 100% scaling as the SDR baseline.",
                 risky));
+        }
+
+        if (context.Capabilities.IsWindows && context.Capabilities.Displays is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "Configured profiles comply with 100% DPI, but live Windows host display DPI was not probed.",
+                "Run scripts/diagnose-host.ps1 on Windows 11 to inspect live display scaling."));
         }
 
         return Task.FromResult(new DiagnosticCheckResult(
@@ -222,6 +233,17 @@ public sealed class AntiCheatGuardCheck : IDiagnosticCheck
 
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
+        if (context.Capabilities.AntiCheatComponents is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope,
+                context.Capabilities.IsWindows ? DiagnosticSeverity.Unknown : DiagnosticSeverity.Info,
+                context.Capabilities.IsWindows
+                    ? "Anti-cheat service inventory was not probed on this host (informational only)."
+                    : "Informational AntiCheatGuard active; Windows service inspection requires a Windows 11 host.",
+                context.Capabilities.IsWindows ? "Run scripts/diagnose-host.ps1 on Windows 11 to inspect installed anti-cheat services." : null));
+        }
+
         var detected = context.Capabilities.AntiCheatComponents.Where(c => c.Detected).ToList();
         if (detected.Count > 0)
         {

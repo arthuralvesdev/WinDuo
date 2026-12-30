@@ -96,7 +96,7 @@ public static class DoctorReportFormatter
         sb.AppendLine("WinDuo Doctor Report");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Generated: {report.GeneratedAtUtc:O}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Host OS:   {report.HostOperatingSystem} (Windows={report.IsWindowsHost})");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"Summary:   Pass={report.PassedCount} Info={report.InfoCount} Warn={report.WarningCount} Fail={report.FailedCount} Skipped={report.SkippedCount}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"Summary:   Pass={report.PassedCount} Info={report.InfoCount} Warn={report.WarningCount} Fail={report.FailedCount} Unknown={report.UnknownCount} Skipped={report.SkippedCount}");
         sb.AppendLine();
 
         foreach (var r in report.Results)
@@ -127,7 +127,7 @@ public static class DoctorReportFormatter
         sb.AppendLine();
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Generated:** `{report.GeneratedAtUtc:O}`");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Host OS:** `{report.HostOperatingSystem}` (Windows: `{report.IsWindowsHost}`)");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Totals:** Pass `{report.PassedCount}` | Info `{report.InfoCount}` | Warning `{report.WarningCount}` | Fail `{report.FailedCount}` | Skipped `{report.SkippedCount}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Totals:** Pass `{report.PassedCount}` | Info `{report.InfoCount}` | Warning `{report.WarningCount}` | Fail `{report.FailedCount}` | Unknown `{report.UnknownCount}` | Skipped `{report.SkippedCount}`");
         sb.AppendLine();
         sb.AppendLine("| Severity | ID | Scope | Check | Summary |");
         sb.AppendLine("|---|---|---|---|---|");

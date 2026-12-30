@@ -12,11 +12,19 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
         var rdp = context.Capabilities.MultiRdp;
+        if (rdp is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "Multi-RDP / TermWrap status was not probed on this host.",
+                "Run scripts/diagnose-host.ps1 as Administrator on Windows 11."));
+        }
+
         if (!rdp.TermServicesRunning)
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Fail,
-                "Windows Remote Desktop Services (TermService) is not running.",
+                "Windows Remote Desktop Services (TermService) is not enabled or not running.",
                 "Enable Remote Desktop and ensure TermService is running."));
         }
 
@@ -28,7 +36,15 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
                 "Install TermWrap (MIT) from https://github.com/llccd/TermWrap and re-run Doctor."));
         }
 
-        if (!rdp.TermWrapOffsetMatched)
+        if (rdp.TermWrapOffsetMatched is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "TermWrap ServiceDll is configured, but live offset match was not probed.",
+                "Inspect the Windows Application Event Log for TermWrap offset finder entries."));
+        }
+
+        if (!rdp.TermWrapOffsetMatched.Value)
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Warning,
@@ -52,12 +68,20 @@ public sealed class GpuTopologyCheck : IDiagnosticCheck
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
         var gpus = context.Capabilities.Gpus;
+        if (gpus is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "GPU PCIe topology and hardware encoder probing are not yet implemented in native WindowsHostProbe.",
+                "Run scripts/diagnose-host.ps1 on Windows 11 to inspect GPUs and PCI location."));
+        }
+
         if (gpus.Count == 0)
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Fail,
                 "No GPU adapters reported in host snapshot.",
-                "Run scripts/diagnose-host.ps1 on Windows 11 with WHQL GPU drivers installed."));
+                "Verify WHQL GPU drivers are installed on Windows 11."));
         }
 
         var details = gpus.Select(g =>
@@ -100,6 +124,14 @@ public sealed class DisplayHostCheck : IDiagnosticCheck
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
         var displays = context.Capabilities.Displays;
+        if (displays is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "Host display topology probing is not yet implemented in native WindowsHostProbe.",
+                "Run scripts/diagnose-host.ps1 on Windows 11 to inspect monitors and scaling."));
+        }
+
         if (displays.Count == 0)
         {
             return Task.FromResult(new DiagnosticCheckResult(
@@ -139,6 +171,14 @@ public sealed class AudioCapabilitiesCheck : IDiagnosticCheck
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
         var endpoints = context.Capabilities.AudioEndpoints;
+        if (endpoints is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "CoreAudio endpoint probing is not yet implemented in native WindowsHostProbe.",
+                "Run scripts/diagnose-host.ps1 on Windows 11 to list audio devices."));
+        }
+
         int outputs = endpoints.Count(e => !e.IsCapture);
         int inputs = endpoints.Count(e => e.IsCapture);
 
@@ -204,6 +244,14 @@ public sealed class UacAndLockPolicyCheck : IDiagnosticCheck
     public Task<DiagnosticCheckResult> EvaluateAsync(DiagnosticContext context, CancellationToken cancellationToken = default)
     {
         var uac = context.Capabilities.UacPolicy;
+        if (uac is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "UAC and lock-screen registry policies could not be read on this host.",
+                "Run scripts/diagnose-host.ps1 on Windows 11 to inspect HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System."));
+        }
+
         var notes = new List<string>
         {
             $"EnableLUA (UAC): {uac.UacEnabled}",

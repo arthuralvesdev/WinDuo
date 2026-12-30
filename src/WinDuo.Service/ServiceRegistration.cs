@@ -51,6 +51,7 @@ public static class ServiceRegistration
             services.AddSingleton<ISessionPlatform>(new WindowsSessionPlatform());
             services.AddSingleton<IProcessRunner, WindowsProcessRunner>();
             services.AddSingleton<ICredentialStore>(new WindowsCredentialStore(Path.Combine(options.DataDirectory, "credentials")));
+            services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
         }
@@ -60,6 +61,7 @@ public static class ServiceRegistration
             services.AddSingleton<ISessionPlatform, UnsupportedSessionPlatform>();
             services.AddSingleton<IProcessRunner, UnsupportedProcessRunner>();
             services.AddSingleton<ICredentialStore, UnsupportedCredentialStore>();
+            services.AddSingleton<IWindowsAccountManager, UnsupportedWindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, UnsupportedAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, UnsupportedProfileIsolationManager>();
         }

@@ -40,6 +40,7 @@ public sealed class SessionOrchestrator
     private readonly IRdpClientAdapter _rdp;
     private readonly IStreamingHostAdapter _streaming;
     private readonly ICredentialStore _credentials;
+    private readonly IWindowsAccountManager? _accounts;
     private readonly OrchestratorOptions _options;
     private readonly SessionEventJournal _journal;
     private readonly TimeProvider _time;
@@ -57,7 +58,8 @@ public sealed class SessionOrchestrator
         OrchestratorOptions options,
         SessionEventJournal journal,
         TimeProvider? timeProvider = null,
-        IEnumerable<ISessionLifecycleHook>? hooks = null)
+        IEnumerable<ISessionLifecycleHook>? hooks = null,
+        IWindowsAccountManager? accountManager = null)
     {
         _ports = ports;
         _platform = platform;
@@ -65,6 +67,7 @@ public sealed class SessionOrchestrator
         _rdp = rdp;
         _streaming = streaming;
         _credentials = credentials;
+        _accounts = accountManager;
         _options = options;
         _journal = journal;
         _time = timeProvider ?? TimeProvider.System;
@@ -130,6 +133,13 @@ public sealed class SessionOrchestrator
 
             step = "load credentials";
             var password = await _credentials.GetOrCreatePasswordAsync(profile.WindowsAccountName, cancellationToken);
+
+            if (_accounts is not null)
+            {
+                step = "ensure managed Windows account";
+                var accountInstance = InstanceName.Parse(profile.WindowsAccountName);
+                await _accounts.EnsureManagedAccountAsync(accountInstance, password, cancellationToken);
+            }
 
             step = $"start {_rdp.DependencyName}";
             var rdpSpec = _rdp.BuildHeadlessConnectSpec(profile, network, _options.RdpClientExecutable, password);
@@ -309,7 +319,7 @@ public sealed class SessionOrchestrator
         }
     }
 
-    public void UpdateObservedDesktop(InstanceName instance, DesktopAccessState access, int dpi)
+    public void UpdateObservedDesktop(InstanceName instance, DesktopAccessState access, int? dpi)
     {
         lock (_sync)
         {
@@ -323,16 +333,44 @@ public sealed class SessionOrchestrator
 
     private async Task ApplyDpiPolicyAsync(SessionEntry entry, int sessionId, CancellationToken cancellationToken)
     {
-        int observed = await _platform.QueryDpiScaleAsync(sessionId, cancellationToken);
-        var eval = DpiNormalizationPolicy.Evaluate(entry.Profile, observed);
+        int? observed = await _platform.QueryDpiScaleAsync(sessionId, cancellationToken);
+        if (observed is null)
+        {
+            entry.ActiveDpi = null;
+            _journal.Record(
+                entry.Instance.Value,
+                SessionEventLevel.Warning,
+                $"DPI scale for session {sessionId} is unknown/unreadable; #154 safeguard cannot confirm 100% scaling.");
+            return;
+        }
+
+        var eval = DpiNormalizationPolicy.Evaluate(entry.Profile, observed.Value);
         if (eval.RequiresNormalization)
         {
             _journal.Record(entry.Instance.Value, SessionEventLevel.Info, eval.Reason);
-            await _platform.NormalizeDpiAsync(sessionId, eval.TargetDpiScalePercent, cancellationToken);
-            observed = await _platform.QueryDpiScaleAsync(sessionId, cancellationToken);
-            if (observed != eval.TargetDpiScalePercent)
+            var normResult = await _platform.NormalizeDpiAsync(sessionId, eval.TargetDpiScalePercent, cancellationToken);
+            if (normResult.Outcome == DpiNormalizationOutcome.NotImplemented)
             {
-                _journal.Record(entry.Instance.Value, SessionEventLevel.Warning, $"DPI still {observed}% after normalization to {eval.TargetDpiScalePercent}%; black-screen risk (#154).");
+                _journal.Record(
+                    entry.Instance.Value,
+                    SessionEventLevel.Warning,
+                    $"Runtime DPI normalization is not implemented ({normResult.Note ?? "no platform implementation"}); session remains at {observed.Value}% (#154 risk).");
+            }
+            else if (normResult.Outcome == DpiNormalizationOutcome.Failed)
+            {
+                _journal.Record(
+                    entry.Instance.Value,
+                    SessionEventLevel.Warning,
+                    $"Runtime DPI normalization failed ({normResult.Note ?? "unknown error"}); session remains at {observed.Value}% (#154 risk).");
+            }
+            else
+            {
+                observed = await _platform.QueryDpiScaleAsync(sessionId, cancellationToken);
+                if (observed != eval.TargetDpiScalePercent)
+                {
+                    string observedText = observed?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
+                    _journal.Record(entry.Instance.Value, SessionEventLevel.Warning, $"DPI still {observedText}% after normalization to {eval.TargetDpiScalePercent}%; black-screen risk (#154).");
+                }
             }
         }
         else if (eval.HighRiskForBlackScreen)
@@ -371,7 +409,7 @@ public sealed class SessionOrchestrator
         public int? StreamingHostProcessId { get; set; }
         public DesktopAccessState DesktopAccess { get; set; } = DesktopAccessState.Disconnected;
         public SessionIntegrityLevel AgentIntegrity { get; set; }
-        public int ActiveDpi { get; set; }
+        public int? ActiveDpi { get; set; }
         public bool ClientConnected { get; set; }
         public DateTimeOffset? StartedAtUtc { get; set; }
         public DateTimeOffset? LastClientDisconnectUtc { get; set; }

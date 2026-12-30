@@ -41,18 +41,23 @@ public sealed record AntiCheatComponentInfo(
 public sealed record MultiRdpStatus(
     bool TermServicesRunning,
     bool TermWrapInstalled,
-    bool TermWrapOffsetMatched,
+    bool? TermWrapOffsetMatched,
     string? Details);
 
+/// <summary>
+/// Snapshot of host hardware and OS policies. Nullable sections distinguish "not probed / unknown"
+/// (<c>null</c>) from an actual probed empty result so WinDuo Doctor never emits false passes or
+/// false failures.
+/// </summary>
 public sealed record HostCapabilities(
     string OperatingSystem,
     string OsVersion,
     bool IsWindows,
     bool IsElevated,
     int LogicalProcessorCount,
-    IReadOnlyList<GpuAdapterInfo> Gpus,
-    IReadOnlyList<DisplayTopologyInfo> Displays,
-    IReadOnlyList<AudioEndpointInfo> AudioEndpoints,
-    MultiRdpStatus MultiRdp,
-    UacPolicyInfo UacPolicy,
-    IReadOnlyList<AntiCheatComponentInfo> AntiCheatComponents);
+    IReadOnlyList<GpuAdapterInfo>? Gpus,
+    IReadOnlyList<DisplayTopologyInfo>? Displays,
+    IReadOnlyList<AudioEndpointInfo>? AudioEndpoints,
+    MultiRdpStatus? MultiRdp,
+    UacPolicyInfo? UacPolicy,
+    IReadOnlyList<AntiCheatComponentInfo>? AntiCheatComponents);

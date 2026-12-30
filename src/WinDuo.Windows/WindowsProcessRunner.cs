@@ -2,8 +2,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Text;
 using WinDuo.Core.Abstractions;
+using WinDuo.Core.Platform;
 using WinDuo.Windows.Native;
 
 namespace WinDuo.Windows;
@@ -11,7 +11,9 @@ namespace WinDuo.Windows;
 /// <summary>
 /// Windows implementation of <see cref="IProcessRunner"/>.
 /// Launches session-0 helpers (SlimFreeRDP) with hidden window and stdin piping, and launches
-/// interactive session processes (Sunshine) via <c>WTSQueryUserToken</c> + <c>CreateProcessAsUserW</c>.
+/// interactive session processes (Sunshine) via <c>WTSQueryUserToken</c> + <c>CreateEnvironmentBlock</c>
+/// + <c>CreateProcessAsUserW</c>. Fails loudly for unsupported cross-session options rather than
+/// silently ignoring them.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class WindowsProcessRunner : IProcessRunner
@@ -119,12 +121,25 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
     private static ManagedProcessHandle StartInWindowsSession(ManagedProcessSpec spec, int sessionId)
     {
+        if (spec.StandardInput is not null)
+        {
+            throw new NotSupportedException(
+                "StandardInput redirection is not supported when launching a process in another Windows session via CreateProcessAsUserW.");
+        }
+
+        if (spec.EnvironmentVariables is { Count: > 0 })
+        {
+            throw new NotSupportedException(
+                "Custom EnvironmentVariables overrides are not yet supported for cross-session CreateProcessAsUserW launches.");
+        }
+
         if (!WindowsNativeMethods.WTSQueryUserToken(sessionId, out IntPtr userToken))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), $"WTSQueryUserToken failed for session {sessionId}. Service must run as SYSTEM.");
         }
 
         IntPtr primaryToken = IntPtr.Zero;
+        IntPtr environmentBlock = IntPtr.Zero;
         try
         {
             if (!WindowsNativeMethods.DuplicateTokenEx(
@@ -138,13 +153,18 @@ public sealed class WindowsProcessRunner : IProcessRunner
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "DuplicateTokenEx failed.");
             }
 
+            if (!WindowsNativeMethods.CreateEnvironmentBlock(out environmentBlock, primaryToken, inherit: false))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateEnvironmentBlock failed for session {sessionId}.");
+            }
+
             var startupInfo = new WindowsNativeMethods.StartupInfo
             {
                 Cb = Marshal.SizeOf<WindowsNativeMethods.StartupInfo>(),
                 Desktop = @"winsta0\default"
             };
 
-            string commandLine = BuildCommandLine(spec.ExecutablePath, spec.Arguments);
+            string commandLine = WindowsCommandLineBuilder.Build(spec.ExecutablePath, spec.Arguments);
             uint flags = WindowsNativeMethods.CreateUnicodeEnvironment | (spec.RunHidden ? WindowsNativeMethods.CreateNoWindow : 0);
 
             if (!WindowsNativeMethods.CreateProcessAsUserW(
@@ -155,7 +175,7 @@ public sealed class WindowsProcessRunner : IProcessRunner
                     IntPtr.Zero,
                     inheritHandles: false,
                     flags,
-                    IntPtr.Zero,
+                    environmentBlock,
                     spec.WorkingDirectory,
                     ref startupInfo,
                     out var procInfo))
@@ -181,6 +201,11 @@ public sealed class WindowsProcessRunner : IProcessRunner
         }
         finally
         {
+            if (environmentBlock != IntPtr.Zero)
+            {
+                WindowsNativeMethods.DestroyEnvironmentBlock(environmentBlock);
+            }
+
             if (primaryToken != IntPtr.Zero)
             {
                 WindowsNativeMethods.CloseHandle(primaryToken);
@@ -188,26 +213,6 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
             WindowsNativeMethods.CloseHandle(userToken);
         }
-    }
-
-    private static string BuildCommandLine(string executablePath, IReadOnlyList<string> arguments)
-    {
-        var sb = new StringBuilder();
-        sb.Append('"').Append(executablePath).Append('"');
-        foreach (string arg in arguments)
-        {
-            sb.Append(' ');
-            if (arg.Contains(' ', StringComparison.Ordinal))
-            {
-                sb.Append('"').Append(arg).Append('"');
-            }
-            else
-            {
-                sb.Append(arg);
-            }
-        }
-
-        return sb.ToString();
     }
 
     private static void EnsureWindows()

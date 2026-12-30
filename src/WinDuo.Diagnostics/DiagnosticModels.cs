@@ -15,7 +15,8 @@ public enum DiagnosticSeverity
     Info = 1,
     Warning = 2,
     Fail = 3,
-    Skipped = 4
+    Skipped = 4,
+    Unknown = 5
 }
 
 public sealed record DiagnosticContext(
@@ -46,6 +47,7 @@ public sealed record DiagnosticReport(
     public int WarningCount => Results.Count(r => r.Severity == DiagnosticSeverity.Warning);
     public int FailedCount => Results.Count(r => r.Severity == DiagnosticSeverity.Fail);
     public int SkippedCount => Results.Count(r => r.Severity == DiagnosticSeverity.Skipped);
+    public int UnknownCount => Results.Count(r => r.Severity == DiagnosticSeverity.Unknown);
     public bool HasFailures => FailedCount > 0;
 }
 

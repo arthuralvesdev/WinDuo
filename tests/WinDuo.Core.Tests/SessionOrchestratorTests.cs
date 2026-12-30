@@ -1,3 +1,4 @@
+using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
 using WinDuo.Core.Services;
 using WinDuo.TestDoubles;
@@ -13,9 +14,11 @@ public sealed class SessionOrchestratorTests
     private readonly PortAllocator _ports = new();
     private readonly SessionEventJournal _journal = new();
 
-    private SessionOrchestrator Create(params ISessionLifecycleHook[] hooks) => new(
+    private SessionOrchestrator Create(IWindowsAccountManager? accountManager = null, params ISessionLifecycleHook[] hooks) => new(
         _ports, _platform, _processes, new FakeRdpAdapter(), new FakeStreamingHost(), _credentials,
-        new OrchestratorOptions("wfreerdp.exe", "/cfg", TimeSpan.FromSeconds(1)), _journal, new ManualTimeProvider(), hooks);
+        new OrchestratorOptions("wfreerdp.exe", "/cfg", TimeSpan.FromSeconds(1)), _journal, new ManualTimeProvider(), hooks, accountManager);
+
+    private SessionOrchestrator Create(params ISessionLifecycleHook[] hooks) => Create(null, hooks);
 
     [Fact]
     public async Task Start_HappyPath_RunsRdpThenSunshineInSession()
@@ -182,6 +185,41 @@ public sealed class SessionOrchestratorTests
         var orch = Create(hook);
         await Assert.ThrowsAsync<SessionStartException>(() => orch.StartAsync(Profiles.Seat()));
         Assert.Empty(_processes.Running);
+    }
+
+    [Fact]
+    public async Task Dpi154_UnknownDpi_LeavesActiveDpiNullAndLogsWarning()
+    {
+        _platform.InitialDpi = null;
+        var orch = Create();
+        var info = await orch.StartAsync(Profiles.Seat());
+
+        Assert.Null(info.ActiveDpiScalePercent);
+        Assert.Empty(_platform.Normalizations);
+        Assert.Contains(_journal.Snapshot(), e => e.Level == SessionEventLevel.Warning && e.Message.Contains("unknown/unreadable", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Dpi154_NormalizationNotImplemented_LogsWarningAndKeepsObservedDpi()
+    {
+        _platform.InitialDpi = 200;
+        _platform.NormalizationOutcome = WinDuo.Core.Abstractions.DpiNormalizationOutcome.NotImplemented;
+        var orch = Create();
+        var info = await orch.StartAsync(Profiles.Seat());
+
+        Assert.Equal(200, info.ActiveDpiScalePercent);
+        Assert.Contains(_journal.Snapshot(), e => e.Level == SessionEventLevel.Warning && e.Message.Contains("not implemented", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AccountManager_RefusesForeignAccount_AbortsStartAndRollsBack()
+    {
+        var accounts = new FakeWindowsAccountManager { RefuseAccount = _ => true };
+        var orch = Create(accountManager: accounts);
+
+        await Assert.ThrowsAsync<SessionStartException>(() => orch.StartAsync(Profiles.Seat()));
+        Assert.Empty(_processes.Started);
+        Assert.Empty(_ports.GetAllAllocations());
     }
 
     [Fact]

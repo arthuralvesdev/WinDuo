@@ -34,6 +34,7 @@ if (OperatingSystem.IsWindows())
     services.AddSingleton<ISessionPlatform>(new WindowsSessionPlatform());
     services.AddSingleton<IProcessRunner, WindowsProcessRunner>();
     services.AddSingleton<ICredentialStore>(new WindowsCredentialStore(Path.Combine(dataDir, "credentials")));
+    services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
     services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
     services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
     services.AddSingleton<IHostProbe>(new WindowsHostProbe());
@@ -43,6 +44,7 @@ else
     services.AddSingleton<ISessionPlatform, UnsupportedSessionPlatform>();
     services.AddSingleton<IProcessRunner, UnsupportedProcessRunner>();
     services.AddSingleton<ICredentialStore, UnsupportedCredentialStore>();
+    services.AddSingleton<IWindowsAccountManager, UnsupportedWindowsAccountManager>();
     services.AddSingleton<IAudioSessionRouter, UnsupportedAudioSessionRouter>();
     services.AddSingleton<IProfileIsolationManager, UnsupportedProfileIsolationManager>();
     services.AddSingleton<IHostProbe, CrossPlatformHostProbe>();

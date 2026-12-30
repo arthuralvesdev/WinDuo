@@ -93,7 +93,7 @@ public sealed record SessionRuntimeInfo(
     int? StreamingHostProcessId,
     DesktopAccessState DesktopAccess,
     SessionIntegrityLevel AgentIntegrity,
-    int ActiveDpiScalePercent,
+    int? ActiveDpiScalePercent,
     bool ClientConnected,
     DateTimeOffset? StartedAtUtc,
     DateTimeOffset? LastClientDisconnectUtc,

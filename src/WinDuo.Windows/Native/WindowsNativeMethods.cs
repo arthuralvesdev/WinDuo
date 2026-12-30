@@ -8,12 +8,32 @@ internal static partial class WindowsNativeMethods
 {
     internal const int WtsUserName = 5;
     internal const int WtsConnectState = 8;
-    internal const int CryptProtectLocalMachine = 0x4;
     internal const uint CreateNoWindow = 0x08000000;
     internal const uint CreateUnicodeEnvironment = 0x00000400;
     internal const int SecurityImpersonation = 2;
     internal const int TokenPrimary = 1;
     internal const uint MaximumAllowed = 0x02000000;
+    internal const int TokenUserInfoClass = 1;
+
+    internal static readonly IntPtr HkeyLocalMachine = new(unchecked((int)0x80000002));
+    internal static readonly IntPtr HkeyUsers = new(unchecked((int)0x80000003));
+    internal const uint KeyRead = 0x20019;
+    internal const uint RegSz = 1;
+    internal const uint RegExpandSz = 2;
+    internal const uint RegDword = 4;
+
+    internal const uint SddlRevision1 = 1;
+    internal const int SeFileObject = 1;
+    internal const uint DaclSecurityInformation = 0x00000004;
+    internal const uint ProtectedDaclSecurityInformation = 0x80000000;
+
+    internal const uint UserPrivUser = 1;
+    internal const uint UfScript = 0x0001;
+    internal const uint UfNormalAccount = 0x0200;
+    internal const uint UfDontExpirePasswd = 0x10000;
+    internal const uint NerrSuccess = 0;
+    internal const uint NerrUserNotFound = 2221;
+    internal const uint ErrorMemberInAlias = 1378;
 
     internal enum WtsConnectStateClass
     {
@@ -42,6 +62,13 @@ internal static partial class WindowsNativeMethods
     {
         public int Size;
         public IntPtr Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SidAndAttributes
+    {
+        public IntPtr Sid;
+        public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -74,6 +101,31 @@ internal static partial class WindowsNativeMethods
         public IntPtr ThreadHandle;
         public int ProcessId;
         public int ThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct UserInfo1
+    {
+        public string Name;
+        public string? Password;
+        public uint PasswordAge;
+        public uint Priv;
+        public string? HomeDir;
+        public string? Comment;
+        public uint Flags;
+        public string? ScriptPath;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct UserInfo1003
+    {
+        public string Password;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct LocalGroupMembersInfo3
+    {
+        public string DomainAndName;
     }
 
     [LibraryImport("wtsapi32.dll", SetLastError = true)]
@@ -118,6 +170,35 @@ internal static partial class WindowsNativeMethods
         int tokenType,
         out IntPtr newToken);
 
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool LookupAccountSidW(
+        string? systemName,
+        IntPtr sid,
+        [Out] char[] name,
+        ref uint cchName,
+        [Out] char[] referencedDomainName,
+        ref uint cchReferencedDomainName,
+        out int peUse);
+
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -134,6 +215,107 @@ internal static partial class WindowsNativeMethods
         ref StartupInfo startupInfo,
         out ProcessInformation processInformation);
 
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial int RegOpenKeyExW(
+        IntPtr hKey,
+        string subKey,
+        uint ulOptions,
+        uint samDesired,
+        out IntPtr phkResult);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial int RegQueryValueExW(
+        IntPtr hKey,
+        string? valueName,
+        IntPtr reserved,
+        out uint type,
+        IntPtr data,
+        ref uint dataSize);
+
+    [LibraryImport("advapi32.dll")]
+    internal static partial int RegCloseKey(IntPtr hKey);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string stringSecurityDescriptor,
+        uint stringSdRevision,
+        out IntPtr securityDescriptor,
+        out uint securityDescriptorSize);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetSecurityDescriptorDacl(
+        IntPtr securityDescriptor,
+        [MarshalAs(UnmanagedType.Bool)] out bool daclPresent,
+        out IntPtr dacl,
+        [MarshalAs(UnmanagedType.Bool)] out bool daclDefaulted);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial uint SetNamedSecurityInfoW(
+        string objectName,
+        int objectType,
+        uint securityInfo,
+        IntPtr owner,
+        IntPtr group,
+        IntPtr dacl,
+        IntPtr sacl);
+
+    [LibraryImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateEnvironmentBlock(
+        out IntPtr environment,
+        IntPtr token,
+        [MarshalAs(UnmanagedType.Bool)] bool inherit);
+
+    [LibraryImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DestroyEnvironmentBlock(IntPtr environment);
+
+    [DllImport("userenv.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetUserProfileDirectoryW(
+        IntPtr token,
+        [Out] char[]? profileDir,
+        ref uint size);
+
+    [LibraryImport("netapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial uint NetUserGetInfo(
+        string? serverName,
+        string userName,
+        uint level,
+        out IntPtr bufPtr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static extern uint NetUserAdd(
+        string? serverName,
+        uint level,
+        ref UserInfo1 buf,
+        out uint parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static extern uint NetUserSetInfo(
+        string? serverName,
+        string userName,
+        uint level,
+        ref UserInfo1003 buf,
+        out uint parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static extern uint NetLocalGroupAddMembers(
+        string? serverName,
+        string groupName,
+        uint level,
+        ref LocalGroupMembersInfo3 buf,
+        uint totalEntries);
+
+    [LibraryImport("netapi32.dll")]
+    internal static partial uint NetApiBufferFree(IntPtr buffer);
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool CloseHandle(IntPtr handle);
@@ -147,7 +329,7 @@ internal static partial class WindowsNativeMethods
     internal static extern bool CryptProtectData(
         ref DataBlob dataIn,
         string? description,
-        IntPtr optionalEntropy,
+        ref DataBlob optionalEntropy,
         IntPtr reserved,
         IntPtr promptStruct,
         int flags,
@@ -159,7 +341,7 @@ internal static partial class WindowsNativeMethods
     internal static extern bool CryptUnprotectData(
         ref DataBlob dataIn,
         IntPtr descriptionOut,
-        IntPtr optionalEntropy,
+        ref DataBlob optionalEntropy,
         IntPtr reserved,
         IntPtr promptStruct,
         int flags,

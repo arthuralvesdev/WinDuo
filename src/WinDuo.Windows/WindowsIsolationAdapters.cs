@@ -7,7 +7,8 @@ namespace WinDuo.Windows;
 
 /// <summary>
 /// Windows per-session audio isolation adapter ([W]/[V]).
-/// Coordinates per-session audio sink tags and SlimFreeRDP audio/mic endpoint bindings.
+/// CoreAudio / virtual audio sink routing is not implemented yet; explicitly reports
+/// <see cref="AudioRoutingStatus.NotImplemented"/> rather than pretending audio was isolated.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAudioSessionRouter : IAudioSessionRouter
@@ -15,8 +16,13 @@ public sealed class WindowsAudioSessionRouter : IAudioSessionRouter
     public Task<AudioRoutingHandle> EstablishAsync(AudioRoutingPlan plan, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
-        string id = $"{plan.InstanceName}-s{plan.WindowsSessionId}-{Guid.NewGuid():N}";
-        return Task.FromResult(new AudioRoutingHandle(id, plan, DateTimeOffset.UtcNow));
+        string id = $"{plan.InstanceName}-s{plan.WindowsSessionId}-unimplemented";
+        return Task.FromResult(new AudioRoutingHandle(
+            RoutingId: id,
+            Plan: plan,
+            EstablishedAtUtc: DateTimeOffset.UtcNow,
+            Status: AudioRoutingStatus.NotImplemented,
+            Note: "CoreAudio/virtual-sink per-session routing is not yet implemented; audio currently relies on SlimFreeRDP /audio-mode:redirect."));
     }
 
     public Task TeardownAsync(AudioRoutingHandle handle, CancellationToken cancellationToken = default)
@@ -62,7 +68,6 @@ public sealed class WindowsProfileIsolationManager : IProfileIsolationManager
     public Task ReleaseIsolatedProfileAsync(IsolatedProfileLayout layout, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
-        // Persistent user data (sunshine_state.json, steam data) is preserved across restarts; temp files may be pruned.
         if (Directory.Exists(layout.TempDirectory))
         {
             foreach (string file in Directory.EnumerateFiles(layout.TempDirectory))

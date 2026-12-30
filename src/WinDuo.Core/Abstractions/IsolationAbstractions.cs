@@ -2,6 +2,12 @@ using WinDuo.Core.Domain;
 
 namespace WinDuo.Core.Abstractions;
 
+public enum AudioRoutingStatus
+{
+    Active = 0,
+    NotImplemented = 1
+}
+
 public sealed record AudioRoutingPlan(
     string InstanceName,
     int WindowsSessionId,
@@ -13,7 +19,9 @@ public sealed record AudioRoutingPlan(
 public sealed record AudioRoutingHandle(
     string RoutingId,
     AudioRoutingPlan Plan,
-    DateTimeOffset EstablishedAtUtc);
+    DateTimeOffset EstablishedAtUtc,
+    AudioRoutingStatus Status = AudioRoutingStatus.Active,
+    string? Note = null);
 
 /// <summary>
 /// Manages per-session audio isolation (output sink assignment and microphone routing) for a

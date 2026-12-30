@@ -9,7 +9,10 @@ namespace WinDuo.Windows;
 
 /// <summary>
 /// Windows Terminal Services (WTS) implementation of <see cref="ISessionPlatform"/>.
-/// Executable only on Windows 11; compiled on Linux for CI verification only ([W]/[V]).
+/// Resolves user profile paths via <c>GetUserProfileDirectoryW</c> and reads per-session DPI from
+/// <c>HKU\&lt;SID&gt;\Control Panel\Desktop\WindowMetrics\AppliedDPI</c>. Never invents a fake 100%
+/// value when DPI cannot be read, and explicitly reports runtime DPI normalization as
+/// <see cref="DpiNormalizationOutcome.NotImplemented"/>.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) : ISessionPlatform
@@ -31,15 +34,12 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
             if (TryFindSessionByAccount(request.Profile.WindowsAccountName, out int sessionId, out var state))
             {
                 var access = MapConnectState(state);
-                string profilePath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    "..",
-                    request.Profile.WindowsAccountName);
+                string? profilePath = TryGetUserProfileDirectory(sessionId);
 
                 return new WindowsSessionHandle(
                     WindowsSessionId: sessionId,
                     AccountName: request.Profile.WindowsAccountName,
-                    ProfilePath: Path.GetFullPath(profilePath),
+                    ProfilePath: profilePath,
                     DesktopAccess: access,
                     AgentIntegrity: SessionIntegrityLevel.SystemService);
             }
@@ -75,22 +75,44 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
         }
     }
 
-    public Task<int> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default)
+    public Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
-        // Per-session DPI inspection via HKU\<SID> requires resolving the session's user SID on Windows 11 ([V]).
-        // Returns baseline 100% until validated on Windows 11 with a live WTS session.
-        _ = windowsSessionId;
-        return Task.FromResult(100);
+        string? sid = TryGetSessionUserSid(windowsSessionId);
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            return Task.FromResult<int?>(null);
+        }
+
+        int? dpi = WindowsRegistryReader.ReadDword(
+            WindowsNativeMethods.HkeyUsers,
+            $@"{sid}\Control Panel\Desktop\WindowMetrics",
+            "AppliedDPI")
+            ?? WindowsRegistryReader.ReadDword(
+                WindowsNativeMethods.HkeyUsers,
+                $@"{sid}\Control Panel\Desktop",
+                "LogPixels");
+
+        if (dpi is null or <= 0)
+        {
+            return Task.FromResult<int?>(null);
+        }
+
+        int percent = (int)Math.Round(dpi.Value * 100.0 / 96.0);
+        return Task.FromResult<int?>(percent);
     }
 
-    public Task NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default)
+    public Task<DpiNormalizationResult> NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
         ArgumentOutOfRangeException.ThrowIfLessThan(targetDpiScalePercent, 100);
-        // SlimFreeRDP passes /scale-desktop:100 on connect; runtime DPI override via DisplayConfig/registry is [V].
         _ = windowsSessionId;
-        return Task.CompletedTask;
+
+        // Live per-session DPI mutation via DisplayConfigSetDeviceInfo is not implemented yet.
+        // SlimFreeRDP requests /scale-desktop:100 on connect; report NotImplemented instead of faking success.
+        return Task.FromResult(new DpiNormalizationResult(
+            DpiNormalizationOutcome.NotImplemented,
+            "Live DisplayConfig DPI mutation is not yet implemented; initial scaling relies on SlimFreeRDP /scale-desktop."));
     }
 
     public Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default)
@@ -99,7 +121,6 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
         if (!WindowsNativeMethods.WTSLogoffSession(IntPtr.Zero, windowsSessionId, wait: true))
         {
             int err = Marshal.GetLastWin32Error();
-            // ERROR_CTX_WINSTATION_NOT_FOUND (7022) means already logged off.
             if (err != 7022)
             {
                 throw new Win32Exception(err, $"WTSLogoffSession failed for session {windowsSessionId}.");
@@ -107,6 +128,86 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
         }
 
         return Task.CompletedTask;
+    }
+
+    private static string? TryGetUserProfileDirectory(int sessionId)
+    {
+        if (!WindowsNativeMethods.WTSQueryUserToken(sessionId, out IntPtr userToken))
+        {
+            return null;
+        }
+
+        try
+        {
+            uint size = 0;
+            _ = WindowsNativeMethods.GetUserProfileDirectoryW(userToken, null, ref size);
+            if (size == 0)
+            {
+                return null;
+            }
+
+            char[] buffer = new char[size];
+            if (!WindowsNativeMethods.GetUserProfileDirectoryW(userToken, buffer, ref size))
+            {
+                return null;
+            }
+
+            int nullIdx = Array.IndexOf(buffer, '\0');
+            return nullIdx >= 0 ? new string(buffer, 0, nullIdx) : new string(buffer);
+        }
+        finally
+        {
+            WindowsNativeMethods.CloseHandle(userToken);
+        }
+    }
+
+    private static string? TryGetSessionUserSid(int sessionId)
+    {
+        if (!WindowsNativeMethods.WTSQueryUserToken(sessionId, out IntPtr userToken))
+        {
+            return null;
+        }
+
+        try
+        {
+            _ = WindowsNativeMethods.GetTokenInformation(userToken, WindowsNativeMethods.TokenUserInfoClass, IntPtr.Zero, 0, out int length);
+            if (length <= 0)
+            {
+                return null;
+            }
+
+            IntPtr buffer = Marshal.AllocHGlobal(length);
+            try
+            {
+                if (!WindowsNativeMethods.GetTokenInformation(userToken, WindowsNativeMethods.TokenUserInfoClass, buffer, length, out _))
+                {
+                    return null;
+                }
+
+                var user = Marshal.PtrToStructure<WindowsNativeMethods.SidAndAttributes>(buffer);
+                if (!WindowsNativeMethods.ConvertSidToStringSidW(user.Sid, out IntPtr sidStrPtr))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return Marshal.PtrToStringUni(sidStrPtr);
+                }
+                finally
+                {
+                    WindowsNativeMethods.LocalFree(sidStrPtr);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        finally
+        {
+            WindowsNativeMethods.CloseHandle(userToken);
+        }
     }
 
     private static bool TryFindSessionByAccount(

@@ -169,4 +169,37 @@ public sealed class DoctorTests
         Assert.Contains("| Severity | ID |", md, StringComparison.Ordinal);
         Assert.Contains("\"DOC-ACG-01\"", json, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Doctor_WindowsHostWithUnprobedSubsystems_ReportsUnknownNeverFakePassOrFail()
+    {
+        var partialWindows = new HostCapabilities(
+            OperatingSystem: "Microsoft Windows 11 Pro",
+            OsVersion: "10.0.26100.0",
+            IsWindows: true,
+            IsElevated: true,
+            LogicalProcessorCount: 16,
+            Gpus: null,
+            Displays: null,
+            AudioEndpoints: null,
+            MultiRdp: new MultiRdpStatus(true, true, TermWrapOffsetMatched: null, Details: "ServiceDll=TermWrap.dll"),
+            UacPolicy: null,
+            AntiCheatComponents: null);
+
+        var report = await DoctorEngine.CreateDefault().RunAsync(
+            WinDuoConfiguration.CreateDefault(),
+            new StubHostProbe(partialWindows),
+            "sunshine.exe",
+            "wfreerdp.exe");
+
+        Assert.False(report.HasFailures);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-GPU-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-DSP-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-AUD-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-RDP-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-UAC-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-DPI-01").Severity);
+        Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-ACG-01").Severity);
+        Assert.Equal(7, report.UnknownCount);
+    }
 }

@@ -138,7 +138,10 @@ public sealed class CliApplication(
         stdout.WriteLine($"Loopback:    {item.Runtime?.Network?.LoopbackAddress ?? "-"}");
         stdout.WriteLine($"Base Port:   {item.Runtime?.Network?.SunshineBasePort.ToString(CultureInfo.InvariantCulture) ?? "-"}");
         stdout.WriteLine($"Desktop:     {item.Runtime?.DesktopAccess.ToString() ?? "-"}");
-        stdout.WriteLine($"Active DPI:  {(item.Runtime is not null ? $"{item.Runtime.ActiveDpiScalePercent}%" : "-")}");
+        string dpiText = item.Runtime is null
+            ? "-"
+            : (item.Runtime.ActiveDpiScalePercent is int pct ? $"{pct}%" : "unknown");
+        stdout.WriteLine($"Active DPI:  {dpiText}");
         if (!string.IsNullOrWhiteSpace(item.Runtime?.LastError))
         {
             stdout.WriteLine($"Last Error:  {item.Runtime.LastError}");

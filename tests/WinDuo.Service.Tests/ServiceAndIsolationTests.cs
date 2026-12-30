@@ -74,6 +74,19 @@ public sealed class ServiceAndIsolationTests : IDisposable
     }
 
     [Fact]
+    public async Task AudioSessionHook_WhenNotImplemented_LogsWarningInsteadOfFalseSuccess()
+    {
+        _audio.StatusToReturn = WinDuo.Core.Abstractions.AudioRoutingStatus.NotImplemented;
+        var (manager, _) = CreateManager();
+        var seat = InstanceName.Parse("winduo-seat1");
+
+        await manager.StartInstanceAsync(seat);
+        var logs = _journal.Snapshot(seat.Value);
+        Assert.Contains(logs, e => e.Level == SessionEventLevel.Warning && e.Message.Contains("not implemented", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, e => e.Message.Contains("Audio routing established", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task InstanceManager_AddAndRemoveProfiles_EnforcesRules()
     {
         var (manager, _) = CreateManager();

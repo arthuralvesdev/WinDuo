@@ -22,12 +22,12 @@ public sealed class CrossPlatformHostProbe : IHostProbe
             IsWindows: OperatingSystem.IsWindows(),
             IsElevated: Environment.IsPrivilegedProcess,
             LogicalProcessorCount: Environment.ProcessorCount,
-            Gpus: [],
-            Displays: [],
-            AudioEndpoints: [],
-            MultiRdp: new MultiRdpStatus(false, false, false, "Not applicable on non-Windows OS."),
-            UacPolicy: new UacPolicyInfo(false, 0, false, false),
-            AntiCheatComponents: []);
+            Gpus: null,
+            Displays: null,
+            AudioEndpoints: null,
+            MultiRdp: null,
+            UacPolicy: null,
+            AntiCheatComponents: null);
 
         return Task.FromResult(caps);
     }
