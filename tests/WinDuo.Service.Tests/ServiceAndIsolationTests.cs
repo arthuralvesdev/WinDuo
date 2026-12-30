@@ -1,8 +1,10 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
 using WinDuo.Core.Ipc;
 using WinDuo.Core.Services;
+using WinDuo.Core.Watchdog;
 using WinDuo.Service;
 using WinDuo.TestDoubles;
 using Xunit;
@@ -123,7 +125,19 @@ public sealed class ServiceAndIsolationTests : IDisposable
     [Fact]
     public async Task Worker_StopAsync_ShutsDownAllActiveSessions()
     {
-        var (manager, _) = CreateManager();
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        var hooks = new ISessionLifecycleHook[]
+        {
+            new ProfileIsolationHook(_profiles, Path.Combine(_dir, "data"), _journal),
+            new AudioSessionHook(_audio, _journal)
+        };
+        var orchestrator = new SessionOrchestrator(
+            new PortAllocator(), _platform, _processes, new FakeRdpAdapter(), new FakeStreamingHost(), _credentials,
+            new OrchestratorOptions("wfreerdp.exe", Path.Combine(_dir, "sunshine"), TimeSpan.FromSeconds(1)),
+            _journal, new ManualTimeProvider(), hooks);
+        var manager = new InstanceManager(store, orchestrator, _journal);
+        var watchdog = new GpuWatchdogEngine(orchestrator, _platform, _processes, new FakeGpuMonitor(), _journal);
+
         await manager.StartInstanceAsync(InstanceName.Parse("winduo-seat1"));
 
         var ipcServer = new WinDuoIpcServer(
@@ -131,7 +145,7 @@ public sealed class ServiceAndIsolationTests : IDisposable
             new CrossPlatformPipeServerFactory(),
             new WinDuoIpcServerOptions(PipeName: $"winduo-worker-test-{Guid.NewGuid():N}"));
 
-        using var worker = new WinDuoWorker(manager, ipcServer, _journal, NullLogger<WinDuoWorker>.Instance);
+        using var worker = new WinDuoWorker(manager, store, ipcServer, watchdog, _journal, NullLogger<WinDuoWorker>.Instance);
         await worker.StartAsync(CancellationToken.None);
         await worker.StopAsync(CancellationToken.None);
 
@@ -155,5 +169,12 @@ public sealed class ServiceAndIsolationTests : IDisposable
         var manager = provider.GetRequiredService<InstanceManager>();
         await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
             manager.StartInstanceAsync(InstanceName.Parse("winduo-seat1")));
+
+        var gpuMonitor = provider.GetRequiredService<IGpuMonitor>();
+        var dummySession = new SessionRuntimeInfo(
+            "winduo-seat1", SessionState.Running, 2, null, 100, 101,
+            DesktopAccessState.Accessible, SessionIntegrityLevel.SystemService, 100, false, null, null, null);
+        await Assert.ThrowsAsync<PlatformNotSupportedException>(() => gpuMonitor.SampleSessionAsync(dummySession));
+        Assert.NotNull(provider.GetRequiredService<GpuWatchdogEngine>());
     }
 }

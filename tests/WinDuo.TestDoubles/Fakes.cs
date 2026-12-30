@@ -214,6 +214,67 @@ public sealed class FakeProfileIsolationManager : IProfileIsolationManager
     }
 }
 
+public sealed class FakeGpuMonitor(TimeProvider? timeProvider = null) : IGpuMonitor
+{
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
+
+    public TelemetryProbeStatus ProbeStatus { get; set; } = TelemetryProbeStatus.Available;
+    public string? AdapterLuid { get; set; } = "0x00000000-0x00012345";
+    public double? GpuUtilizationPercent { get; set; } = 1.0;
+    public long? AllocatedVramMb { get; set; } = 64;
+    public bool? EncoderSessionActive { get; set; } = false;
+    public bool? ClientConnected { get; set; } = true;
+    public bool? CaptureStalledOrBlackFrame { get; set; } = false;
+    public string? DiagnosticNote { get; set; }
+    public Func<SessionRuntimeInfo, GpuSessionTelemetry>? CustomSampler { get; set; }
+    public List<SessionRuntimeInfo> SampledSessions { get; } = [];
+    public List<SessionRuntimeInfo> ReleaseCalls { get; } = [];
+
+    public Task<GpuSessionTelemetry> SampleSessionAsync(
+        SessionRuntimeInfo session,
+        CancellationToken cancellationToken = default)
+    {
+        SampledSessions.Add(session);
+        if (CustomSampler is not null)
+        {
+            return Task.FromResult(CustomSampler(session));
+        }
+
+        return Task.FromResult(new GpuSessionTelemetry(
+            InstanceName: session.InstanceName,
+            WindowsSessionId: session.WindowsSessionId,
+            ProbeStatus: ProbeStatus,
+            AdapterLuid: AdapterLuid,
+            GpuUtilizationPercent: GpuUtilizationPercent,
+            AllocatedVramMb: AllocatedVramMb,
+            EncoderSessionActive: EncoderSessionActive,
+            ClientConnected: ClientConnected,
+            CaptureStalledOrBlackFrame: CaptureStalledOrBlackFrame,
+            SampledAtUtc: _time.GetUtcNow(),
+            DiagnosticNote: DiagnosticNote));
+    }
+
+    public Task<GpuResourceReleaseResult> ReleaseOrphanedGpuResourcesAsync(
+        SessionRuntimeInfo session,
+        CancellationToken cancellationToken = default)
+    {
+        ReleaseCalls.Add(session);
+        if (!WinDuo.Core.Watchdog.WatchdogOwnershipGuard.IsManagedInstanceName(session.InstanceName))
+        {
+            return Task.FromResult(new GpuResourceReleaseResult(GpuResourceReleaseOutcome.RefusedNotOwned, Note: "Not a WinDuo instance."));
+        }
+
+        // Simulate GPU resources actually becoming free once released.
+        EncoderSessionActive = false;
+        AllocatedVramMb = 0;
+        GpuUtilizationPercent = 0.0;
+        return Task.FromResult(new GpuResourceReleaseResult(
+            GpuResourceReleaseOutcome.Released,
+            ReleasedProcessId: session.StreamingHostProcessId,
+            Note: "Simulated GPU resource release."));
+    }
+}
+
 public static class Profiles
 {
     public static SessionProfile Seat(string name = "winduo-seat1", int dpi = 100) =>

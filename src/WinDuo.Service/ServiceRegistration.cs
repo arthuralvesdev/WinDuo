@@ -3,6 +3,7 @@ using WinDuo.Core.Abstractions;
 using WinDuo.Core.Ipc;
 using WinDuo.Core.Platform;
 using WinDuo.Core.Services;
+using WinDuo.Core.Watchdog;
 using WinDuo.Integrations.SlimFreeRdp;
 using WinDuo.Integrations.Sunshine;
 using WinDuo.Windows;
@@ -55,6 +56,7 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
+            services.AddSingleton<IGpuMonitor, WindowsGpuMonitor>();
             services.AddSingleton<INamedPipeServerFactory>(new WindowsPipeServerFactory());
         }
         else
@@ -66,6 +68,7 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, UnsupportedWindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, UnsupportedAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, UnsupportedProfileIsolationManager>();
+            services.AddSingleton<IGpuMonitor, UnsupportedGpuMonitor>();
             services.AddSingleton<INamedPipeServerFactory, CrossPlatformPipeServerFactory>();
         }
 
@@ -86,6 +89,8 @@ public static class ServiceRegistration
 
         services.AddSingleton<SessionOrchestrator>();
         services.AddSingleton<InstanceManager>();
+        services.AddSingleton(WatchdogPolicyOptions.Default);
+        services.AddSingleton<GpuWatchdogEngine>();
         services.AddSingleton(new WinDuoIpcServerOptions(PipeName: options.PipeName));
         services.AddSingleton<WinDuoIpcServer>();
         return services;

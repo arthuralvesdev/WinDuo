@@ -72,3 +72,14 @@ public sealed class UnsupportedProfileIsolationManager : IProfileIsolationManage
 
     public Task ReleaseIsolatedProfileAsync(IsolatedProfileLayout layout, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException(Message);
 }
+
+public sealed class UnsupportedGpuMonitor : IGpuMonitor
+{
+    private const string Message = "GPU session monitoring and orphaned GPU resource cleanup require Windows 11.";
+
+    public Task<GpuSessionTelemetry> SampleSessionAsync(SessionRuntimeInfo session, CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+
+    public Task<GpuResourceReleaseResult> ReleaseOrphanedGpuResourcesAsync(SessionRuntimeInfo session, CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+}

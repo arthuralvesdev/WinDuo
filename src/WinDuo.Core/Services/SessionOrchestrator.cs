@@ -282,8 +282,75 @@ public sealed class SessionOrchestrator
         if (pid is int p)
         {
             await _processes.StopAsync(p, _options.ProcessStopTimeout, cancellationToken);
+            lock (_sync)
+            {
+                if (_entries.TryGetValue(instance.Value, out var entry) && entry.StreamingHostProcessId == p)
+                {
+                    entry.StreamingHostProcessId = null;
+                }
+            }
+
             _journal.Record(instance.Value, SessionEventLevel.Warning, $"Streaming host stopped: {reason}");
         }
+    }
+
+    /// <summary>
+    /// Restarts only the streaming host process inside an already-running Windows session without
+    /// logging off the user session. Used by the GPU watchdog when Sunshine crashes or stalls.
+    /// </summary>
+    public async Task<SessionRuntimeInfo> RestartStreamingHostAsync(
+        InstanceName instance,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        SessionEntry entry;
+        int? oldPid;
+        int sessionId;
+        NetworkAllocation network;
+        SessionProfile profile;
+
+        lock (_sync)
+        {
+            if (!_entries.TryGetValue(instance.Value, out entry!))
+            {
+                throw new KeyNotFoundException($"Unknown instance '{instance}'.");
+            }
+
+            if (entry.WindowsSessionId is not int sid || entry.Network is null)
+            {
+                throw new InvalidOperationException($"Cannot restart streaming host for '{instance}': Windows session or network allocation is missing.");
+            }
+
+            oldPid = entry.StreamingHostProcessId;
+            sessionId = sid;
+            network = entry.Network;
+            profile = entry.Profile;
+            entry.State = SessionState.Recovering;
+        }
+
+        if (oldPid is int pid)
+        {
+            await _processes.StopAsync(pid, _options.ProcessStopTimeout, cancellationToken);
+        }
+
+        string configDir = Path.Combine(_options.StreamingHostConfigRoot, instance.Value);
+        var streamingSpec = await _streaming.BuildLaunchSpecAsync(profile, network, sessionId, configDir, cancellationToken);
+        if (profile.CpuAffinity.Enabled)
+        {
+            streamingSpec = streamingSpec with { ProcessorAffinityMask = profile.CpuAffinity.ProcessorMask };
+        }
+
+        var streamingProcess = await _processes.StartAsync(streamingSpec, cancellationToken);
+        lock (_sync)
+        {
+            entry.StreamingHostProcessId = streamingProcess.ProcessId;
+            entry.State = SessionState.Running;
+            entry.LastError = null;
+            entry.Compensations.Push(("stop streaming host", () => _processes.StopAsync(streamingProcess.ProcessId, _options.ProcessStopTimeout, CancellationToken.None)));
+        }
+
+        _journal.Record(instance.Value, SessionEventLevel.Info, $"Streaming host restarted (PID {streamingProcess.ProcessId}): {reason}");
+        return entry.Snapshot();
     }
 
     public void ReportClientConnection(InstanceName instance, bool connected)
