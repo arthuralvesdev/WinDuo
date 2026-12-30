@@ -20,7 +20,10 @@ string slimFreeRdpExe = Path.Combine(depsDir, "SlimFreeRDP", "wfreerdp.exe");
 
 var services = new ServiceCollection();
 services.AddSingleton<IConfigurationStore>(_ => new JsonConfigurationStore(configPath));
-services.AddSingleton<IWinDuoServiceClient>(_ => new WinDuoIpcClient(pipeName));
+IPipeEndpointProbe pipeProbe = OperatingSystem.IsWindows()
+    ? new WindowsPipeEndpointProbe()
+    : new CrossPlatformPipeEndpointProbe();
+services.AddSingleton<IWinDuoServiceClient>(_ => new WinDuoIpcClient(pipeName, endpointProbe: pipeProbe));
 services.AddSingleton(_ => DoctorEngine.CreateDefault());
 
 if (OperatingSystem.IsWindows())

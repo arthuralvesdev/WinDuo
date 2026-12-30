@@ -367,12 +367,117 @@ public sealed class IpcNamedPipeTests : IDisposable
         var stderr = new StringWriter();
         var cli = new CliApplication(client, store, stdout, stderr);
 
-        await Assert.ThrowsAsync<WinDuoServiceUnavailableException>(() => client.ListInstancesAsync());
+        var ex = await Assert.ThrowsAsync<WinDuoServiceUnavailableException>(() => client.ListInstancesAsync());
+        Assert.Equal(ServiceUnavailableReason.NotRunning, ex.Reason);
 
         int code = await cli.RunAsync(["start", "winduo-seat1"]);
         Assert.Equal(3, code);
         Assert.Contains("Service unavailable", stderr.ToString(), StringComparison.Ordinal);
         Assert.Contains("no local fallback", stderr.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RemoveProfile_AccessDenied_NeverFallsBackToLocalEdit()
+    {
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        _ = await store.LoadAsync();
+
+        var accessDeniedClient = new WinDuoIpcClient(
+            pipeName: $"winduo-denied-{Guid.NewGuid():N}",
+            connectTimeout: TimeSpan.FromMilliseconds(200),
+            streamConnector: (_, _) => Task.FromException<Stream>(new UnauthorizedAccessException("ERROR_ACCESS_DENIED")));
+
+        var ex = await Assert.ThrowsAsync<WinDuoServiceUnavailableException>(() => accessDeniedClient.RemoveProfileAsync(InstanceName.Parse("winduo-seat1")));
+        Assert.Equal(ServiceUnavailableReason.AccessDenied, ex.Reason);
+
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var cli = new CliApplication(accessDeniedClient, store, stdout, stderr);
+
+        int code = await cli.RunAsync(["config", "remove-profile", "winduo-seat1"]);
+        Assert.Equal(5, code);
+        Assert.Contains("Access denied", stderr.ToString(), StringComparison.Ordinal);
+
+        // Profile MUST remain intact in local config because the service may be running with active sessions.
+        var cfg = await store.LoadAsync();
+        Assert.Contains(cfg.Profiles, p => p.Name == "winduo-seat1");
+    }
+
+    [Fact]
+    public async Task RemoveProfile_BusyOrUnresponsiveService_NeverFallsBackToLocalEdit()
+    {
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        _ = await store.LoadAsync();
+
+        // Create a real pipe whose single instance is occupied (never calling WaitForConnectionAsync),
+        // so the endpoint exists on disk while ConnectAsync times out.
+        string busyPipe = $"winduo-busy-{Guid.NewGuid():N}";
+        using var busyServer = new NamedPipeServerStream(
+            busyPipe,
+            PipeDirection.InOut,
+            maxNumberOfServerInstances: 1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+        // Occupy the single server instance with a client that never completes? Or just keep the server
+        // created without accepting? On Linux, creating NamedPipeServerStream binds and listens on the socket,
+        // so connect() succeeds immediately into the kernel backlog. To reliably simulate a connect timeout
+        // against an existing endpoint, inject a connector that times out while using the real probe against
+        // the live socket file created by busyServer!
+        var busyClient = new WinDuoIpcClient(
+            pipeName: busyPipe,
+            connectTimeout: TimeSpan.FromMilliseconds(100),
+            streamConnector: async (_, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                throw new TimeoutException("unreachable");
+            });
+
+        var ex = await Assert.ThrowsAsync<WinDuoServiceUnavailableException>(() => busyClient.RemoveProfileAsync(InstanceName.Parse("winduo-seat1")));
+        Assert.Equal(ServiceUnavailableReason.Unresponsive, ex.Reason);
+
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var cli = new CliApplication(busyClient, store, stdout, stderr);
+
+        int code = await cli.RunAsync(["config", "remove-profile", "winduo-seat1"]);
+        Assert.Equal(4, code);
+        Assert.Contains("Service unresponsive", stderr.ToString(), StringComparison.Ordinal);
+
+        // Profile MUST remain intact in local config.
+        var cfg = await store.LoadAsync();
+        Assert.Contains(cfg.Profiles, p => p.Name == "winduo-seat1");
+    }
+
+    [Fact]
+    public async Task RemoveProfile_UnknownProbeState_FailsClosedWithoutLocalEdit()
+    {
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        _ = await store.LoadAsync();
+
+        var unknownProbeClient = new WinDuoIpcClient(
+            pipeName: $"winduo-unknown-{Guid.NewGuid():N}",
+            connectTimeout: TimeSpan.FromMilliseconds(100),
+            endpointProbe: new FixedPipeEndpointProbe(PipeEndpointState.Unknown),
+            streamConnector: (_, _) => Task.FromException<Stream>(new TimeoutException("connect timeout")));
+
+        var ex = await Assert.ThrowsAsync<WinDuoServiceUnavailableException>(() => unknownProbeClient.ListInstancesAsync());
+        Assert.Equal(ServiceUnavailableReason.Unresponsive, ex.Reason);
+
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var cli = new CliApplication(unknownProbeClient, store, stdout, stderr);
+
+        int code = await cli.RunAsync(["config", "remove-profile", "winduo-seat1"]);
+        Assert.Equal(4, code);
+
+        var cfg = await store.LoadAsync();
+        Assert.Contains(cfg.Profiles, p => p.Name == "winduo-seat1");
+    }
+
+    private sealed class FixedPipeEndpointProbe(PipeEndpointState state) : IPipeEndpointProbe
+    {
+        public PipeEndpointState Probe(string pipeName) => state;
     }
 
     [Fact]

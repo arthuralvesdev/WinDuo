@@ -6,11 +6,34 @@ using WinDuo.Core.Services;
 namespace WinDuo.Core.Ipc;
 
 /// <summary>
+/// Cross-platform pipe endpoint probe. On Linux/macOS, checks whether the Unix domain socket backing
+/// <see cref="NamedPipeClientStream"/> exists. On Windows, returns <see cref="PipeEndpointState.Unknown"/>
+/// (fail-closed) so callers should inject <c>WindowsPipeEndpointProbe</c> which queries <c>WaitNamedPipeW</c>.
+/// </summary>
+public sealed class CrossPlatformPipeEndpointProbe : IPipeEndpointProbe
+{
+    public PipeEndpointState Probe(string pipeName)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return PipeEndpointState.Unknown;
+        }
+
+        string socketPath = Path.IsPathRooted(pipeName)
+            ? pipeName
+            : Path.Combine(Path.GetTempPath(), $"CoreFxPipe_{pipeName}");
+
+        return Path.Exists(socketPath) ? PipeEndpointState.Exists : PipeEndpointState.NotFound;
+    }
+}
+
+/// <summary>
 /// Named-pipe IPC client used by <c>WinDuo.Cli</c> to send control requests to <c>WinDuo.Service</c>.
-/// Fails clearly with <see cref="WinDuoServiceUnavailableException"/> if the service is not running,
-/// and with <see cref="WinDuoIpcCommunicationException"/> if the pipe drops or times out after
-/// connecting (flagging <see cref="WinDuoIpcCommunicationException.OperationOutcomeUnknown"/> for
-/// mutating operations).
+/// Fails clearly with <see cref="WinDuoServiceUnavailableException"/> distinguishing
+/// <see cref="ServiceUnavailableReason.NotRunning"/>, <see cref="ServiceUnavailableReason.AccessDenied"/>,
+/// and <see cref="ServiceUnavailableReason.Unresponsive"/>, and with <see cref="WinDuoIpcCommunicationException"/>
+/// if the pipe drops or times out after connecting (flagging
+/// <see cref="WinDuoIpcCommunicationException.OperationOutcomeUnknown"/> for mutating operations).
 /// </summary>
 public sealed class WinDuoIpcClient(
     string pipeName = WinDuoIpcConstants.DefaultPipeName,
@@ -18,12 +41,16 @@ public sealed class WinDuoIpcClient(
     TimeSpan? ioTimeout = null,
     TimeSpan? quickOperationTimeout = null,
     TimeSpan? longOperationTimeout = null,
-    int maxMessageBytes = WinDuoIpcConstants.MaxMessageBytes) : IWinDuoServiceClient
+    int maxMessageBytes = WinDuoIpcConstants.MaxMessageBytes,
+    IPipeEndpointProbe? endpointProbe = null,
+    Func<string, CancellationToken, Task<Stream>>? streamConnector = null) : IWinDuoServiceClient
 {
     private readonly TimeSpan _connectTimeout = connectTimeout ?? WinDuoIpcConstants.DefaultConnectTimeout;
     private readonly TimeSpan _ioTimeout = ioTimeout ?? WinDuoIpcConstants.DefaultIoTimeout;
     private readonly TimeSpan _quickOpTimeout = quickOperationTimeout ?? WinDuoIpcConstants.DefaultQuickOperationTimeout;
     private readonly TimeSpan _longOpTimeout = longOperationTimeout ?? WinDuoIpcConstants.DefaultLongOperationTimeout;
+    private readonly IPipeEndpointProbe _endpointProbe = endpointProbe ?? new CrossPlatformPipeEndpointProbe();
+    private readonly Func<string, CancellationToken, Task<Stream>> _streamConnector = streamConnector ?? ConnectNamedPipeAsync;
 
     public string PipeName { get; } = pipeName;
 
@@ -111,43 +138,94 @@ public sealed class WinDuoIpcClient(
         bool isLongOperation = false,
         CancellationToken cancellationToken = default)
     {
-        await using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-
+        Stream client;
         try
         {
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             connectCts.CancelAfter(_connectTimeout);
-            await client.ConnectAsync(connectCts.Token);
+            client = await _streamConnector(PipeName, connectCts.Token);
         }
-        catch (Exception ex) when (ex is TimeoutException or IOException or SocketException or UnauthorizedAccessException ||
-                                   (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        catch (UnauthorizedAccessException ex)
         {
             throw new WinDuoServiceUnavailableException(
-                $"WinDuoService is not running or denied access on pipe '{PipeName}'. Start WinDuoService as an Administrator (no local fallback).",
+                ServiceUnavailableReason.AccessDenied,
+                $"Access denied connecting to WinDuoService on pipe '{PipeName}'. Run this command from an elevated Administrator prompt.",
                 ex);
         }
-
-        try
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied)
         {
-            using (var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-            {
-                writeCts.CancelAfter(_ioTimeout);
-                await IpcFraming.WriteMessageAsync(client, request, maxMessageBytes, writeCts.Token);
-            }
-
-            TimeSpan waitTimeout = (isLongOperation ? _longOpTimeout : _quickOpTimeout) + _ioTimeout;
-            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            readCts.CancelAfter(waitTimeout);
-            return await IpcFraming.ReadMessageAsync<IpcResponse>(client, maxMessageBytes, readCts.Token);
+            throw new WinDuoServiceUnavailableException(
+                ServiceUnavailableReason.AccessDenied,
+                $"Access denied connecting to WinDuoService on pipe '{PipeName}'. Run this command from an elevated Administrator prompt.",
+                ex);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or TimeoutException ||
+        catch (FileNotFoundException ex)
+        {
+            throw new WinDuoServiceUnavailableException(
+                ServiceUnavailableReason.NotRunning,
+                $"WinDuoService is not running (pipe '{PipeName}' does not exist). Start WinDuoService as an Administrator (no local fallback).",
+                ex);
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or SocketException ||
                                    (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            string reason = ex is OperationCanceledException or TimeoutException
-                ? $"Timed out waiting for WinDuoService response to '{request.Command}'."
-                : $"Lost connection to WinDuoService while executing '{request.Command}': {ex.Message}";
+            PipeEndpointState state = _endpointProbe.Probe(PipeName);
+            throw state switch
+            {
+                PipeEndpointState.NotFound => new WinDuoServiceUnavailableException(
+                    ServiceUnavailableReason.NotRunning,
+                    $"WinDuoService is not running (pipe '{PipeName}' does not exist). Start WinDuoService as an Administrator (no local fallback).",
+                    ex),
+                PipeEndpointState.AccessDenied => new WinDuoServiceUnavailableException(
+                    ServiceUnavailableReason.AccessDenied,
+                    $"Access denied connecting to WinDuoService on pipe '{PipeName}'. Run this command from an elevated Administrator prompt.",
+                    ex),
+                _ => new WinDuoServiceUnavailableException(
+                    ServiceUnavailableReason.Unresponsive,
+                    $"WinDuoService did not respond on pipe '{PipeName}' within {_connectTimeout.TotalSeconds:0.##}s (service may be busy or starting).",
+                    ex)
+            };
+        }
 
-            throw new WinDuoIpcCommunicationException(reason, operationOutcomeUnknown: isMutating, ex);
+        await using (client)
+        {
+            try
+            {
+                using (var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    writeCts.CancelAfter(_ioTimeout);
+                    await IpcFraming.WriteMessageAsync(client, request, maxMessageBytes, writeCts.Token);
+                }
+
+                TimeSpan waitTimeout = (isLongOperation ? _longOpTimeout : _quickOpTimeout) + _ioTimeout;
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                readCts.CancelAfter(waitTimeout);
+                return await IpcFraming.ReadMessageAsync<IpcResponse>(client, maxMessageBytes, readCts.Token);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or TimeoutException ||
+                                       (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+            {
+                string reason = ex is OperationCanceledException or TimeoutException
+                    ? $"Timed out waiting for WinDuoService response to '{request.Command}'."
+                    : $"Lost connection to WinDuoService while executing '{request.Command}': {ex.Message}";
+
+                throw new WinDuoIpcCommunicationException(reason, operationOutcomeUnknown: isMutating, ex);
+            }
+        }
+    }
+
+    private static async Task<Stream> ConnectNamedPipeAsync(string pipeName, CancellationToken cancellationToken)
+    {
+        var stream = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        try
+        {
+            await stream.ConnectAsync(cancellationToken);
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
         }
     }
 

@@ -58,8 +58,18 @@ public sealed class CliApplication(
         }
         catch (WinDuoServiceUnavailableException ex)
         {
-            stderr.WriteLine($"Service unavailable: {ex.Message}");
-            return 3;
+            switch (ex.Reason)
+            {
+                case ServiceUnavailableReason.AccessDenied:
+                    stderr.WriteLine($"Access denied: {ex.Message}");
+                    return 5;
+                case ServiceUnavailableReason.Unresponsive:
+                    stderr.WriteLine($"Service unresponsive: {ex.Message}");
+                    return 4;
+                default:
+                    stderr.WriteLine($"Service unavailable: {ex.Message}");
+                    return 3;
+            }
         }
         catch (WinDuoIpcCommunicationException ex)
         {
@@ -273,9 +283,9 @@ public sealed class CliApplication(
                         // When WinDuoService is running, removal goes through the service so active sessions are protected.
                         removed = await serviceClient.RemoveProfileAsync(name, cancellationToken);
                     }
-                    catch (WinDuoServiceUnavailableException)
+                    catch (WinDuoServiceUnavailableException ex) when (ex.Reason == ServiceUnavailableReason.NotRunning)
                     {
-                        // Service is not running: safe to edit local configuration directly.
+                        // Service is provably not running: safe to edit local configuration directly.
                         var config = await configStore.LoadAsync(cancellationToken);
                         var remaining = config.Profiles
                             .Where(p => !string.Equals(p.Name, name.Value, StringComparison.OrdinalIgnoreCase))

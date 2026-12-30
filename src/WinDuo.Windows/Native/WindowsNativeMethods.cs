@@ -379,6 +379,12 @@ internal static partial class WindowsNativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool CloseServiceHandle(IntPtr scObject);
 
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool WaitNamedPipeW(
+        string lpNamedPipeName,
+        uint nTimeOut);
+
     [LibraryImport("kernel32.dll")]
     internal static partial IntPtr LocalFree(IntPtr hMem);
 

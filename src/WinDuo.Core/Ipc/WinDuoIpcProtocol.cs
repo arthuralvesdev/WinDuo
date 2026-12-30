@@ -90,20 +90,63 @@ public sealed class IpcProtocolException : Exception
     }
 }
 
+public enum ServiceUnavailableReason
+{
+    /// <summary>The service control pipe was confirmed not to exist (service is stopped).</summary>
+    NotRunning = 0,
+
+    /// <summary>The service pipe rejected access due to insufficient permissions.</summary>
+    AccessDenied = 1,
+
+    /// <summary>The service pipe exists or could not be proven absent, and did not respond before timeout.</summary>
+    Unresponsive = 2
+}
+
+public enum PipeEndpointState
+{
+    NotFound = 0,
+    Exists = 1,
+    AccessDenied = 2,
+    Unknown = 3
+}
+
+/// <summary>
+/// Probes whether a named pipe endpoint exists without mutating server state, used to distinguish
+/// a provably absent service from an unresponsive/busy or access-denied service.
+/// </summary>
+public interface IPipeEndpointProbe
+{
+    PipeEndpointState Probe(string pipeName);
+}
+
 public sealed class WinDuoServiceUnavailableException : Exception
 {
+    public ServiceUnavailableReason Reason { get; }
+
     public WinDuoServiceUnavailableException()
     {
+        Reason = ServiceUnavailableReason.Unresponsive;
     }
 
     public WinDuoServiceUnavailableException(string message)
         : base(message)
     {
+        Reason = ServiceUnavailableReason.Unresponsive;
     }
 
     public WinDuoServiceUnavailableException(string message, Exception innerException)
         : base(message, innerException)
     {
+        Reason = ServiceUnavailableReason.Unresponsive;
+    }
+
+    public WinDuoServiceUnavailableException(
+        ServiceUnavailableReason reason,
+        string message,
+        Exception? innerException = null)
+        : base(message, innerException)
+    {
+        Reason = reason;
     }
 }
 
