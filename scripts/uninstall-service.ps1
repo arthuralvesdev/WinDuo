@@ -6,12 +6,21 @@
 .PARAMETER ServiceName
     Windows service name. Defaults to WinDuoService.
 
+.PARAMETER InstallDirectory
+    Protected installation directory to remove when -RemoveFiles is passed.
+    Defaults to C:\Program Files\WinDuo\Service.
+
+.PARAMETER RemoveFiles
+    Also removes the installed binaries from InstallDirectory after removing the service.
+
 .EXAMPLE
-    .\scripts\uninstall-service.ps1
+    .\scripts\uninstall-service.ps1 -RemoveFiles
 #>
 [CmdletBinding()]
 param(
-    [string]$ServiceName = 'WinDuoService'
+    [string]$ServiceName = 'WinDuoService',
+    [string]$InstallDirectory = (Join-Path -Path $env:ProgramFiles -ChildPath 'WinDuo\Service'),
+    [switch]$RemoveFiles
 )
 
 Set-StrictMode -Version Latest
@@ -29,20 +38,25 @@ if (-not $isAdmin) {
 }
 
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($null -eq $svc) {
+if ($null -ne $svc) {
+    if ($svc.Status -ne 'Stopped') {
+        Write-Output "Stopping service '$ServiceName'..."
+        Stop-Service -Name $ServiceName -Force
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+
+    & sc.exe delete $ServiceName | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "sc.exe delete failed with exit code $LASTEXITCODE"
+    }
+
+    Write-Output "Removed service '$ServiceName'."
+}
+else {
     Write-Output "Service '$ServiceName' is not installed."
-    exit 0
 }
 
-if ($svc.Status -ne 'Stopped') {
-    Write-Output "Stopping service '$ServiceName'..."
-    Stop-Service -Name $ServiceName -Force
-    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+if ($RemoveFiles -and (Test-Path -LiteralPath $InstallDirectory)) {
+    Remove-Item -LiteralPath $InstallDirectory -Recurse -Force
+    Write-Output "Removed installed service binaries at '$InstallDirectory'."
 }
-
-& sc.exe delete $ServiceName | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "sc.exe delete failed with exit code $LASTEXITCODE"
-}
-
-Write-Output "Removed service '$ServiceName'."
