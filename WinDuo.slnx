@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WinDuo.Core/WinDuo.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WinDuo.Core.Tests/WinDuo.Core.Tests.csproj" />
+  </Folder>
+</Solution>

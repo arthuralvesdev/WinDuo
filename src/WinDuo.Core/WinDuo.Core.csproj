@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>WinDuo core domain, session orchestration, port allocation, DPI/UAC safeguards, GPU watchdog, and controller isolation abstractions.</Description>
+  </PropertyGroup>
+</Project>

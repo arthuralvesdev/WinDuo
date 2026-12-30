@@ -1,0 +1,8 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <!-- Test naming (Method_Scenario_Result) and xunit conventions -->
+    <NoWarn>$(NoWarn);CA1707;CA1515;CA2007;CA1861;CA1859</NoWarn>
+  </PropertyGroup>
+</Project>
