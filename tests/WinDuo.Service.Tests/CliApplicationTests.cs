@@ -83,7 +83,8 @@ public sealed class CliApplicationTests : IDisposable
         // Use a real IPC client pointed at a non-existent pipe to prove config commands stay local.
         var unavailableClient = new WinDuoIpcClient(
             pipeName: $"winduo-nonexistent-{Guid.NewGuid():N}",
-            connectTimeout: TimeSpan.FromMilliseconds(100));
+            connectTimeout: TimeSpan.FromMilliseconds(100),
+            endpointProbe: PlatformEndpointProbe.Create());
         var stdout = new StringWriter();
         var stderr = new StringWriter();
         var cli = new CliApplication(unavailableClient, store, stdout, stderr);

@@ -361,7 +361,7 @@ public sealed class IpcNamedPipeTests : IDisposable
     public async Task RealPipe_ServiceNotRunning_FailsClearlyWithoutLocalFallback()
     {
         string deadPipe = $"winduo-dead-{Guid.NewGuid():N}";
-        var client = new WinDuoIpcClient(deadPipe, connectTimeout: TimeSpan.FromMilliseconds(200));
+        var client = new WinDuoIpcClient(deadPipe, connectTimeout: TimeSpan.FromMilliseconds(200), endpointProbe: PlatformEndpointProbe.Create());
         var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
         var stdout = new StringWriter();
         var stderr = new StringWriter();
@@ -571,6 +571,11 @@ public sealed class IpcNamedPipeTests : IDisposable
     [Fact]
     public async Task RealPipe_ConcurrentRequests_AllSucceedCleanly()
     {
+        // On Windows, NamedPipeClientStream.ConnectAsync blocks a pool thread while it waits. All 16 clients
+        // share this process with the server (unlike the real CLI), so make sure the server is not starved.
+        ThreadPool.GetMinThreads(out int workers, out int io);
+        ThreadPool.SetMinThreads(Math.Max(workers, 64), io);
+
         var (server, _, _, _, pipeName) = CreateServer();
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
