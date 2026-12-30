@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>WinDuo Doctor diagnostic engine, host pre-flight checks, and informational AntiCheatGuard compatibility reporting.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinDuo.Core\WinDuo.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="coverlet.collector" />
+    <ProjectReference Include="..\..\src\WinDuo.Core\WinDuo.Core.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Diagnostics\WinDuo.Diagnostics.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Integrations\WinDuo.Integrations.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Windows\WinDuo.Windows.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Service\WinDuo.Service.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Cli\WinDuo.Cli.csproj" />
+  </ItemGroup>
+</Project>
