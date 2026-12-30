@@ -71,12 +71,20 @@ access (#101) → normalize DPI (#154) → launch Sunshine in the session → at
 
 ## Security boundaries
 
-- The service is designed to run as SYSTEM because it must start processes in other sessions; the CLI talks to
-  it over a named pipe restricted to Administrators (W3 design, [W]).
+- The service runs as `SYSTEM` because it must start processes in other sessions (`WTSQueryUserToken`
+  + `CreateProcessAsUserW`) and hold DPAPI current-user-scope credentials.
+- **CLI ↔ Service IPC**: `WinDuo.Cli` sends `start`, `stop`, `status`, `list`, `recover`, and
+  `logs` exclusively over a versioned, length-prefixed JSON named pipe (`WinDuo.Control.v1`,
+  256 KiB max frame, explicit connect/request timeouts, never falling back to local execution when
+  the service is stopped). On Windows, `WindowsPipeServerFactory` creates the pipe via
+  `CreateNamedPipeW` with a protected DACL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` — `SYSTEM` `S-1-5-18` and
+  `Administrators` `S-1-5-32-544` by SID) and `PIPE_REJECT_REMOTE_CLIENTS` ([W]/[V]). Passwords
+  never travel over the pipe or appear in logs. `config` and `doctor` execute locally.
 - WinDuo never disables UAC, never injects into elevated processes, never touches anti-cheat
   drivers, never loads unsigned kernel drivers, never uses BYOVD.
-- `winduo-*` passwords are generated, stored with DPAPI (machine scope, planned), and passed to
-  SlimFreeRDP through standard input in the current launch builder, never on the command line.
+- `winduo-*` passwords are generated, stored with DPAPI (current-user scope for `SYSTEM` +
+  per-account SHA-256 entropy in a `SYSTEM`/`Administrators`-only directory), and passed to
+  SlimFreeRDP through standard input (`/from-stdin:force`), never on the command line.
   The selected SlimFreeRDP build must be checked on Windows to confirm it supports
   `/from-stdin:force`; this behavior is not established by the Linux argument-builder tests.
 

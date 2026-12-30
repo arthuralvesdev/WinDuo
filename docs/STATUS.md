@@ -22,7 +22,7 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 |---|---|
 | W1 Project foundation | Done on Linux; Windows validation [V] pending |
 | W2 Single-session PoC (orchestration side) | Orchestration, adapters, and Windows validation kit ready; real Windows PoC [V] pending |
-| W3 Service and CLI | Core/CLI/Service tested on Linux with fakes; `WinDuo.Windows` hardened, real Windows execution [W]/[V] pending |
+| W3 Service and CLI | Complete on Linux (including real named-pipe IPC tests); Windows service, pipe ACL & platform APIs [W]/[V] pending |
 | W4 WinDuo Doctor | Engine, cross-platform checks, `Unknown` handling, and registry probes implemented; hardware probes partially unimplemented (see below); real Windows validation [W]/[V] pending |
 | W5 GPU watchdog and recovery | Not started |
 | W6 Controller isolation and multi-Steam | Not started |
@@ -49,8 +49,9 @@ To avoid any false success in production, the following return explicit `NotImpl
 | `AccountOwnershipGuard` & `WindowsCommandLineBuilder` | [L] | Refuses accounts without `[WinDuo-Managed]` marker; derives per-account SHA-256 DPAPI entropy; escapes Windows command lines per `CommandLineToArgvW`. |
 | Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, account provisioning hook, DPI unknown/unimplemented states, compensation, and failure paths using test doubles. |
 | SlimFreeRDP & Sunshine adapters | [L] / [V] | Launch arguments and `sunshine.conf` generation tested on Linux; real executables and `/from-stdin:force` need [V]. |
-| `WinDuo.Windows` (`WindowsSessionPlatform`, `WindowsProcessRunner`, `WindowsCredentialStore`, `WindowsAccountManager`, `WindowsHostProbe`, `WindowsAudioSessionRouter`, `WindowsProfileIsolationManager`) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. DPAPI uses current-user scope (`SYSTEM`), per-account entropy, and fail-closed `SYSTEM`/`Administrators`-only SDDL DACL. |
-| `WinDuo.Service` & `WinDuo.Cli` | [L] / [S] / [W] | Tested on Linux with fakes; non-Windows hosts register `Unsupported*` implementations that throw `PlatformNotSupportedException`. |
+| `WinDuo.Windows` (`WindowsSessionPlatform`, `WindowsProcessRunner`, `WindowsCredentialStore`, `WindowsAccountManager`, `WindowsPipeServerFactory`, `WindowsHostProbe`, `WindowsAudioSessionRouter`, `WindowsProfileIsolationManager`) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. DPAPI uses current-user scope (`SYSTEM`), per-account entropy, and fail-closed `SYSTEM`/`Administrators`-only SDDL DACL; control pipe uses `CreateNamedPipeW` with SID SDDL + `PIPE_REJECT_REMOTE_CLIENTS`; `WindowsHostProbe` queries `TermService` directly from SCM. |
+| Named-pipe IPC (`WinDuoIpcServer`, `WinDuoIpcClient`, `IpcFraming`) | [L] / [W] / [V] | Versioned length-prefixed JSON protocol (256 KiB cap, timeouts, zero passwords) tested over real named pipes on CachyOS (cross-connection state, absent service, malformed JSON, oversized frame, unsupported version, 16 concurrent calls). Windows SID ACL & remote-client rejection are [W]/[V]. |
+| `WinDuo.Service` & `WinDuo.Cli` | [L] / [S] / [W] | `start`/`stop`/`status`/`list`/`recover`/`logs` go exclusively over IPC (exit code 3 when service is stopped, no local fallback); `config` and `doctor` stay local. |
 | `WinDuo.Diagnostics` (Doctor + informational AntiCheatGuard) | [L] / [S] / [V] | Separates cross-platform, Windows-only (`Skipped` on Linux), and unprobed (`Unknown`) results. |
 | Architecture boundary tests (`WinDuo.Architecture.Tests`) | [L] | Enforces layering, zero `WinDuo.TestDoubles` in `src/`, and `[SupportedOSPlatform("windows")]` on all `WinDuo.Windows` public types. |
 | Windows validation kit (`docs/windows/*`, `scripts/*.ps1`) | [W] / [V] | 6 scripts parsed and linted with PSScriptAnalyzer (0 errors, 0 warnings); `install-service.ps1` copies binaries to `C:\Program Files\WinDuo\Service` with restricted ACL before `New-Service`. |
@@ -58,7 +59,7 @@ To avoid any false success in production, the following return explicit `NotImpl
 ## Latest Linux verification
 
 - `dotnet build WinDuo.slnx --no-restore`: 0 warnings, 0 errors.
-- `dotnet test WinDuo.slnx --no-build --no-restore`: **105 tests passed** (71 Core, 11 Integrations, 12 Service/CLI, 7 Diagnostics, 4 Architecture).
+- `dotnet test WinDuo.slnx --no-build --no-restore`: **113 tests passed** (71 Core, 11 Integrations, 18 Service/CLI/IPC, 9 Diagnostics, 4 Architecture).
 - `dotnet format WinDuo.slnx --verify-no-changes --no-restore`: 0 formatting issues.
 - `pwsh -NoProfile -File tools/lint-powershell.ps1`: 6 scripts parsed, 0 errors, 0 warnings.
 - Orchestrator, service, CLI lifecycle, and Windows-snapshot Doctor tests use explicit fakes in `tests/WinDuo.TestDoubles` and are [S].
