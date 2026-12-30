@@ -19,15 +19,21 @@ Target baseline configuration:
    - `dependencies.sunshine.found` is `true`.
    - `dependencies.slimFreeRdp.found` is `true`.
 
-## Step 2 — Create the isolated local user (`winduo-seat1`)
+## Step 2 — Account lifecycle (`winduo-seat1`)
 
-Create a dedicated local user account for the seat (standard user recommended first; test elevated
-apps separately in `V-REG-101A`):
+- **When running through `WinDuoService` (W3+)**: WinDuo automatically generates a DPAPI-protected
+  password, creates `winduo-seat1` with the `[WinDuo-Managed]` comment marker, and adds it to
+  `Remote Desktop Users` (`S-1-5-32-555`). **Do not pre-create `winduo-seat1` manually** if you
+  intend to let `WinDuoService` manage it — WinDuo refuses to modify any existing account that
+  lacks the `[WinDuo-Managed]` marker.
+- **When running the manual W2 PoC step-by-step below** (without `WinDuoService`): use a separate
+  disposable test account such as `winduo-poc` so you do not conflict with `winduo-seat1`, or
+  delete the manual account before testing `WinDuoService`:
 
 ```powershell
-$pw = Read-Host -AsSecureString "Enter password for winduo-seat1"
-New-LocalUser -Name "winduo-seat1" -Password $pw -FullName "WinDuo Seat 1" -Description "Isolated WinDuo gaming session"
-Add-LocalGroupMember -Group "Remote Desktop Users" -Member "winduo-seat1"
+$pw = Read-Host -AsSecureString "Enter password for winduo-poc"
+New-LocalUser -Name "winduo-poc" -Password $pw -FullName "WinDuo PoC Seat" -Description "Manual W2 PoC test account"
+Add-LocalGroupMember -Group "Remote Desktop Users" -Member "winduo-poc"
 ```
 
 ## Step 3 — Verify headless SlimFreeRDP session creation (`V-W2-02`)

@@ -22,11 +22,20 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 |---|---|
 | W1 Project foundation | Done on Linux; Windows validation [V] pending |
 | W2 Single-session PoC (orchestration side) | Orchestration, adapters, and Windows validation kit ready; real Windows PoC [V] pending |
-| W3 Service and CLI | Implemented and tested on Linux with fakes; Windows service & platform APIs [W]/[V] pending |
-| W4 WinDuo Doctor | Engine, cross-platform checks, Windows-only checks, informational AntiCheatGuard, and CLI wiring tested on Linux; real Windows host probe [W]/[V] pending |
+| W3 Service and CLI | Core/CLI/Service tested on Linux with fakes; `WinDuo.Windows` hardened, real Windows execution [W]/[V] pending |
+| W4 WinDuo Doctor | Engine, cross-platform checks, `Unknown` handling, and registry probes implemented; hardware probes partially unimplemented (see below); real Windows validation [W]/[V] pending |
 | W5 GPU watchdog and recovery | Not started |
 | W6 Controller isolation and multi-Steam | Not started |
 | W7 Manager and IDD study | Not started |
+
+## Explicitly NOT implemented yet on Windows
+
+To avoid any false success in production, the following return explicit `NotImplemented` / `Unknown` (`null`) states or throw `NotSupportedException` instead of pretending to succeed:
+
+1. **Runtime per-session DPI mutation** (`WindowsSessionPlatform.NormalizeDpiAsync`): returns `DpiNormalizationOutcome.NotImplemented` and logs a warning (`#154`). Reading DPI from `HKU\<SID>\Control Panel\Desktop\WindowMetrics\AppliedDPI` (falling back to `LogPixels`, or `null` if unreadable) is implemented `[W]/[V]`.
+2. **Per-session CoreAudio / virtual audio sink routing** (`WindowsAudioSessionRouter.EstablishAsync`): returns `AudioRoutingStatus.NotImplemented` and logs a warning in `AudioSessionHook`. Audio currently relies on SlimFreeRDP `/audio-mode:redirect`.
+3. **Native C# hardware probes in `WindowsHostProbe`**: DXGI GPU/PCIe topology (`Gpus`), DisplayConfig monitors (`Displays`), CoreAudio endpoints (`AudioEndpoints`), and live TermWrap Event Log offset verification (`TermWrapOffsetMatched`) return `null` so WinDuo Doctor emits `DiagnosticSeverity.Unknown` (never fake `Pass` or `Fail`). Registry probes for UAC/lock policies, TermWrap `ServiceDll` / `fDenyTSConnections`, and AntiCheat service keys are implemented `[W]/[V]`. Use `scripts/diagnose-host.ps1` on Windows 11 for full hardware capture.
+4. **Cross-session custom `EnvironmentVariables` overrides and `StandardInput` redirection** in `WindowsProcessRunner`: throws `NotSupportedException` instead of silently ignoring them. Standard user environment is loaded via `CreateEnvironmentBlock`.
 
 ## Components
 
@@ -35,36 +44,32 @@ An item can be [L] for its logic and still [V] for its real-world effect; both a
 | `InstanceName` (`winduo-*` validation, SAM 20-char limit) | [L] | `InstanceNameTests` |
 | `PortAllocator` (127.0.0.2+, Sunshine port families) | [L] | `PortAllocatorTests`. Real binding of Sunshine to a loopback alias is [V]. |
 | `JsonConfigurationStore` | [L] | Atomic write via temp file + move. |
-| `DpiNormalizationPolicy` (#154 guard) | [L] decision logic / [V] effect | Whether forcing 100% DPI actually avoids the black screen is unverified. |
-| `UacAndLockPolicyGuard` (#101 guard) | [L] decision logic / [V] effect | Desktop-state detection on Windows not yet implemented. |
-| Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, compensation, and failure paths using test doubles. |
-| SlimFreeRDP launch builder | [L] | Linux tests inspect the generated 1080p/60/100%-DPI/SDR arguments. Real executable & `/from-stdin:force` need [V]. |
-| Sunshine config/launch builder | [L] | Linux tests inspect per-instance config and session target; Sunshine has not been launched by WinDuo [V]. |
-| Audio & profile isolation hooks (`AudioSessionHook`, `ProfileIsolationHook`, `ProfileLayoutBuilder`) | [L] / [S] | Hook wiring and isolated directory layout tested on Linux with fakes; real Windows audio endpoints & ACLs are [W]/[V]. |
-| `InstanceManager` & `WinDuo.Service` (`WinDuoWorker`, `ServiceRegistration`) | [L] / [S] / [W] | Profile CRUD, lifecycle, recovery, and graceful shutdown tested on Linux with fakes; `UseWindowsService` and `WinDuoService` execution under SCM are [W]/[V]. Non-Windows hosts register `Unsupported*` implementations that throw `PlatformNotSupportedException`. |
-| `WinDuo.Windows` (WTS session, `CreateProcessAsUserW`, DPAPI credentials, audio/profile adapters, host probe) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. |
-| `WinDuo.Cli` (`list`, `status`, `start`, `stop`, `recover`, `config`, `logs`, `doctor`, `version`) | [L] / [S] | All CLI commands tested on Linux (including exit code 2 when `start` runs on non-Windows and live `winduo doctor` on CachyOS). |
-| `WinDuo.Diagnostics` (Doctor engine, 5 cross-platform checks, 6 Windows-only checks, informational AntiCheatGuard, text/markdown/json formatters) | [L] / [S] / [V] | Cross-platform checks run live on CachyOS (`CrossPlatformHostProbe`) and skip Windows-only checks cleanly; Windows-only checks tested against simulated Windows host snapshots [S] and await real Windows 11 validation [V]. |
-| Architecture boundary tests (`WinDuo.Architecture.Tests`) | [L] | Verifies `WinDuo.Core` isolation, no `WinDuo.Windows` leakage into cross-platform libraries, no `WinDuo.TestDoubles` in `src/`, and `[SupportedOSPlatform("windows")]` on all `WinDuo.Windows` public types. |
-| Windows validation kit (`docs/windows/*`, `scripts/*.ps1`) | [W] / [V] | PowerShell scripts parsed and linted with PSScriptAnalyzer on Linux (0 errors, 0 warnings); never executed on Windows 11. |
-| W2 integrated session | [V] | Requires TermWrap installation, real Windows RDP/session creation, Sunshine, GPU capture, and Moonlight client. |
+| `DpiNormalizationPolicy` (#154 guard) | [L] decision logic / [V] effect | Orchestrator handles `null` DPI and `NotImplemented` normalization with explicit warnings. |
+| `UacAndLockPolicyGuard` (#101 guard) | [L] decision logic / [V] effect | Desktop-state detection beyond WTS connect state (lock/secure desktop) is [V]. |
+| `AccountOwnershipGuard` & `WindowsCommandLineBuilder` | [L] | Refuses accounts without `[WinDuo-Managed]` marker; derives per-account SHA-256 DPAPI entropy; escapes Windows command lines per `CommandLineToArgvW`. |
+| Session orchestrator and rollback | [L] / [S] | Linux unit tests exercise lifecycle, account provisioning hook, DPI unknown/unimplemented states, compensation, and failure paths using test doubles. |
+| SlimFreeRDP & Sunshine adapters | [L] / [V] | Launch arguments and `sunshine.conf` generation tested on Linux; real executables and `/from-stdin:force` need [V]. |
+| `WinDuo.Windows` (`WindowsSessionPlatform`, `WindowsProcessRunner`, `WindowsCredentialStore`, `WindowsAccountManager`, `WindowsHostProbe`, `WindowsAudioSessionRouter`, `WindowsProfileIsolationManager`) | [W] / [V] | Compiles cleanly with `[SupportedOSPlatform("windows")]` and 0 warnings; never executed on Windows 11. DPAPI uses current-user scope (`SYSTEM`), per-account entropy, and fail-closed `SYSTEM`/`Administrators`-only SDDL DACL. |
+| `WinDuo.Service` & `WinDuo.Cli` | [L] / [S] / [W] | Tested on Linux with fakes; non-Windows hosts register `Unsupported*` implementations that throw `PlatformNotSupportedException`. |
+| `WinDuo.Diagnostics` (Doctor + informational AntiCheatGuard) | [L] / [S] / [V] | Separates cross-platform, Windows-only (`Skipped` on Linux), and unprobed (`Unknown`) results. |
+| Architecture boundary tests (`WinDuo.Architecture.Tests`) | [L] | Enforces layering, zero `WinDuo.TestDoubles` in `src/`, and `[SupportedOSPlatform("windows")]` on all `WinDuo.Windows` public types. |
+| Windows validation kit (`docs/windows/*`, `scripts/*.ps1`) | [W] / [V] | 6 scripts parsed and linted with PSScriptAnalyzer (0 errors, 0 warnings); `install-service.ps1` copies binaries to `C:\Program Files\WinDuo\Service` with restricted ACL before `New-Service`. |
 
 ## Latest Linux verification
 
 - `dotnet build WinDuo.slnx --no-restore`: 0 warnings, 0 errors.
-- `dotnet test WinDuo.slnx --no-build --no-restore`: **87 tests passed** (55 Core, 11 Integrations, 11 Service/CLI, 6 Diagnostics, 4 Architecture).
+- `dotnet test WinDuo.slnx --no-build --no-restore`: **105 tests passed** (71 Core, 11 Integrations, 12 Service/CLI, 7 Diagnostics, 4 Architecture).
 - `dotnet format WinDuo.slnx --verify-no-changes --no-restore`: 0 formatting issues.
 - `pwsh -NoProfile -File tools/lint-powershell.ps1`: 6 scripts parsed, 0 errors, 0 warnings.
-- Live CLI smoke test on CachyOS: `winduo doctor --format text` runs 5 cross-platform checks and skips 6 Windows-only checks cleanly.
-- Orchestrator, service, CLI lifecycle, and Windows-snapshot Doctor tests use explicit test doubles and are [S].
+- Orchestrator, service, CLI lifecycle, and Windows-snapshot Doctor tests use explicit fakes in `tests/WinDuo.TestDoubles` and are [S].
 
 ## Regression requirements (OpenStreamMultiSeat issues)
 
 | Issue | WinDuo safeguard | State |
 |---|---|---|
 | [#162](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/162) controller leaks to Steam on main user | planned W6 | Not addressed |
-| [#154](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/154) black screen at 150/200% DPI | `DpiNormalizationPolicy` + `DOC-DPI-01` | Logic & check [L]; real fix [V] |
-| [#101](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/101) elevated apps / lock screen | `UacAndLockPolicyGuard` + `DOC-UAC-01` | Logic & check [L]; real fix [V] |
+| [#154](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/154) black screen at 150/200% DPI | `DpiNormalizationPolicy` + `HKU\<SID>` DPI read + `DOC-DPI-01` | Logic [L]; live DPI mutation not implemented; real fix [V] |
+| [#101](https://github.com/OpenstreamCo/OpenStreamMultiSeat/issues/101) elevated apps / lock screen | `UacAndLockPolicyGuard` + registry `DOC-UAC-01` | Logic [L]; real fix [V] |
 | GPU kept allocated after Moonlight disconnect | planned W5 | Not addressed |
 
 None of these issues is "solved". They have design-level guards and diagnostic checks whose real effect needs Windows 11.

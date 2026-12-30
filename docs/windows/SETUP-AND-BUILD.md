@@ -65,17 +65,20 @@ repositories, licenses, and manual/assisted steps:
 
 ## 5. Install and remove the Windows Service (W3)
 
-Once `WinDuo.Service` is published:
+Publish `WinDuo.Service` first (`.\scripts\build-windows.ps1 -Configuration Release -PublishService`),
+then install it from an **elevated** PowerShell. `install-service.ps1` copies the binaries into
+`C:\Program Files\WinDuo\Service`, applies a `SYSTEM`/`Administrators`-only ACL, and refuses to
+register binaries directly from a user-writable checkout:
 
 ```powershell
 # From an elevated PowerShell:
-.\scripts\install-service.ps1 -Configuration Release
+.\scripts\install-service.ps1 -StartAfterInstall
 ```
 
-To stop and cleanly remove the service:
+To stop and cleanly remove the service (and optionally remove the installed binaries):
 
 ```powershell
-.\scripts\uninstall-service.ps1
+.\scripts\uninstall-service.ps1 -RemoveFiles
 ```
 
 ## 6. Collect a diagnostic bundle for bug reports
