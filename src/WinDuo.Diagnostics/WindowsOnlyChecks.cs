@@ -20,12 +20,20 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
                 "Run scripts/diagnose-host.ps1 as Administrator on Windows 11."));
         }
 
-        if (!rdp.TermServicesRunning)
+        if (!rdp.RdpEnabled)
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Fail,
-                "Windows Remote Desktop Services (TermService) is not enabled or not running.",
-                "Enable Remote Desktop and ensure TermService is running."));
+                "Windows Remote Desktop connections are disabled (fDenyTSConnections != 0).",
+                "Enable Remote Desktop in Windows settings."));
+        }
+
+        if (rdp.TermServiceRunning == false)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Fail,
+                "Windows Remote Desktop Services (TermService) is not running.",
+                "Start the TermService Windows service."));
         }
 
         if (!rdp.TermWrapInstalled)
@@ -34,6 +42,14 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
                 Id, Category, Title, Scope, DiagnosticSeverity.Fail,
                 "TermWrap is not detected; Windows client SKUs restrict RDP to a single concurrent session.",
                 "Install TermWrap (MIT) from https://github.com/llccd/TermWrap and re-run Doctor."));
+        }
+
+        if (rdp.TermServiceRunning is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "Remote Desktop is enabled and TermWrap is configured, but TermService status could not be queried from SCM.",
+                "Run 'Get-Service TermService' or 'scripts/diagnose-host.ps1' as Administrator on Windows 11."));
         }
 
         if (rdp.TermWrapOffsetMatched is null)

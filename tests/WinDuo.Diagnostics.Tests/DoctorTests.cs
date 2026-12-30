@@ -41,7 +41,7 @@ public sealed class DoctorTests
             new AudioEndpointInfo("out-1", "Speakers", false, true),
             new AudioEndpointInfo("in-1", "Microphone", true, true)
         ],
-        MultiRdp: new MultiRdpStatus(true, true, true, "OK"),
+        MultiRdp: new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: "OK"),
         UacPolicy: new UacPolicyInfo(true, 5, true, false),
         AntiCheatComponents: antiCheat ?? []);
 
@@ -91,7 +91,7 @@ public sealed class DoctorTests
     {
         var degraded = HealthyWindowsHost() with
         {
-            MultiRdp = new MultiRdpStatus(true, false, false, null),
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: false, TermWrapOffsetMatched: false, Details: null),
             Gpus = [new GpuAdapterInfo("0:0", "Microsoft Basic Display Adapter", "Microsoft", 0, 0, 0, 0, false, true)]
         };
 
@@ -182,7 +182,7 @@ public sealed class DoctorTests
             Gpus: null,
             Displays: null,
             AudioEndpoints: null,
-            MultiRdp: new MultiRdpStatus(true, true, TermWrapOffsetMatched: null, Details: "ServiceDll=TermWrap.dll"),
+            MultiRdp: new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: null, Details: "ServiceDll=TermWrap.dll"),
             UacPolicy: null,
             AntiCheatComponents: null);
 
@@ -201,5 +201,43 @@ public sealed class DoctorTests
         Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-DPI-01").Severity);
         Assert.Equal(DiagnosticSeverity.Unknown, report.Results.Single(r => r.Id == "DOC-ACG-01").Severity);
         Assert.Equal(7, report.UnknownCount);
+    }
+
+    [Fact]
+    public async Task Doctor_RdpEnabledButTermServiceStopped_FailsWithSpecificReason()
+    {
+        var host = HealthyWindowsHost() with
+        {
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: false, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: null)
+        };
+
+        var report = await DoctorEngine.CreateDefault().RunAsync(
+            WinDuoConfiguration.CreateDefault(),
+            new StubHostProbe(host),
+            "sunshine.exe",
+            "wfreerdp.exe");
+
+        var rdp = report.Results.Single(r => r.Id == "DOC-RDP-01");
+        Assert.Equal(DiagnosticSeverity.Fail, rdp.Severity);
+        Assert.Contains("TermService", rdp.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Doctor_TermServiceUnreadableFromScm_ReportsUnknown()
+    {
+        var host = HealthyWindowsHost() with
+        {
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: null, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: null)
+        };
+
+        var report = await DoctorEngine.CreateDefault().RunAsync(
+            WinDuoConfiguration.CreateDefault(),
+            new StubHostProbe(host),
+            "sunshine.exe",
+            "wfreerdp.exe");
+
+        var rdp = report.Results.Single(r => r.Id == "DOC-RDP-01");
+        Assert.Equal(DiagnosticSeverity.Unknown, rdp.Severity);
+        Assert.Contains("SCM", rdp.Summary, StringComparison.Ordinal);
     }
 }

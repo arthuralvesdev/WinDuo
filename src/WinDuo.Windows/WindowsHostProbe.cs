@@ -92,7 +92,9 @@ public sealed class WindowsHostProbe : IHostProbe
             @"SYSTEM\CurrentControlSet\Services\TermService\Parameters",
             "ServiceDll");
 
-        if (denyTs is null && serviceDll is null)
+        bool? termServiceRunning = TryQueryServiceRunning("TermService");
+
+        if (denyTs is null && serviceDll is null && termServiceRunning is null)
         {
             return null;
         }
@@ -103,10 +105,47 @@ public sealed class WindowsHostProbe : IHostProbe
 
         // Live TermWrap offset match requires reading Application Event Log; keep null (Unknown) rather than guessing.
         return new MultiRdpStatus(
-            TermServicesRunning: rdpEnabled,
+            RdpEnabled: rdpEnabled,
+            TermServiceRunning: termServiceRunning,
             TermWrapInstalled: termWrapInstalled,
             TermWrapOffsetMatched: null,
-            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<unreadable>"}");
+            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<unreadable>"}, TermServiceRunning={termServiceRunning?.ToString() ?? "<unreadable>"}");
+    }
+
+    private static bool? TryQueryServiceRunning(string serviceName)
+    {
+        IntPtr scm = WindowsNativeMethods.OpenSCManagerW(null, null, WindowsNativeMethods.ScManagerConnect);
+        if (scm == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            IntPtr svc = WindowsNativeMethods.OpenServiceW(scm, serviceName, WindowsNativeMethods.ServiceQueryStatus);
+            if (svc == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (!WindowsNativeMethods.QueryServiceStatus(svc, out var status))
+                {
+                    return null;
+                }
+
+                return status.CurrentState == WindowsNativeMethods.ServiceRunning;
+            }
+            finally
+            {
+                _ = WindowsNativeMethods.CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            _ = WindowsNativeMethods.CloseServiceHandle(scm);
+        }
     }
 
     private static UacPolicyInfo? ProbeUacPolicy()

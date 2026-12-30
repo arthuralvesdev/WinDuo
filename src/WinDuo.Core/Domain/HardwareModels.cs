@@ -39,7 +39,8 @@ public sealed record AntiCheatComponentInfo(
     string AdvisoryNote);
 
 public sealed record MultiRdpStatus(
-    bool TermServicesRunning,
+    bool RdpEnabled,
+    bool? TermServiceRunning,
     bool TermWrapInstalled,
     bool? TermWrapOffsetMatched,
     string? Details);
