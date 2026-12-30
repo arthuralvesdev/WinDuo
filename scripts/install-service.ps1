@@ -70,8 +70,8 @@ if ($null -ne $existing) {
 New-Item -ItemType Directory -Path $fullInstallDir -Force | Out-Null
 Copy-Item -Path (Join-Path -Path $SourceDirectory -ChildPath '*') -Destination $fullInstallDir -Recurse -Force
 
-# Harden directory ACL: disable inheritance, grant FullControl only to SYSTEM and Administrators.
-& icacls.exe $fullInstallDir /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
+# Harden directory ACL using locale-independent SIDs: disable inheritance, grant FullControl only to SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544).
+& icacls.exe $fullInstallDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to apply protected ACL to '$fullInstallDir' (icacls exit code $LASTEXITCODE); refusing to register service."
 }

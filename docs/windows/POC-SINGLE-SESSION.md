@@ -33,7 +33,9 @@ Target baseline configuration:
 ```powershell
 $pw = Read-Host -AsSecureString "Enter password for winduo-poc"
 New-LocalUser -Name "winduo-poc" -Password $pw -FullName "WinDuo PoC Seat" -Description "Manual W2 PoC test account"
-Add-LocalGroupMember -Group "Remote Desktop Users" -Member "winduo-poc"
+# Resolve Remote Desktop Users by SID (S-1-5-32-555) so it works on any Windows locale (e.g. pt-BR).
+$rdpGroup = (New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555').Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+Add-LocalGroupMember -Group $rdpGroup -Member "winduo-poc"
 ```
 
 ## Step 3 — Verify headless SlimFreeRDP session creation (`V-W2-02`)
