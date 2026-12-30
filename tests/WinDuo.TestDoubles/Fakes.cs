@@ -70,11 +70,17 @@ public sealed class FakeSessionPlatform : ISessionPlatform
     public bool DpiNormalizationSticks { get; set; } = true;
     public DpiNormalizationOutcome NormalizationOutcome { get; set; } = DpiNormalizationOutcome.Applied;
     public bool FailEnsureSession { get; set; }
+    public TimeSpan EnsureSessionDelay { get; set; } = TimeSpan.Zero;
     public List<int> LoggedOff { get; } = [];
     public List<(int Session, int Dpi)> Normalizations { get; } = [];
 
-    public Task<WindowsSessionHandle> EnsureSessionAsync(SessionLaunchRequest request, CancellationToken cancellationToken = default)
+    public async Task<WindowsSessionHandle> EnsureSessionAsync(SessionLaunchRequest request, CancellationToken cancellationToken = default)
     {
+        if (EnsureSessionDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(EnsureSessionDelay, cancellationToken);
+        }
+
         if (FailEnsureSession)
         {
             throw new TimeoutException("simulated: Windows session did not appear");
@@ -82,7 +88,7 @@ public sealed class FakeSessionPlatform : ISessionPlatform
 
         int id = Interlocked.Increment(ref _nextSessionId);
         DpiBySession[id] = InitialDpi;
-        return Task.FromResult(new WindowsSessionHandle(id, request.Profile.WindowsAccountName, $"C:\\Users\\{request.Profile.WindowsAccountName}", DesktopAccess, AgentIntegrity));
+        return new WindowsSessionHandle(id, request.Profile.WindowsAccountName, $"C:\\Users\\{request.Profile.WindowsAccountName}", DesktopAccess, AgentIntegrity);
     }
 
     public Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default) => Task.FromResult(DesktopAccess);

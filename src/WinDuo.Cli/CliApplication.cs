@@ -61,6 +61,16 @@ public sealed class CliApplication(
             stderr.WriteLine($"Service unavailable: {ex.Message}");
             return 3;
         }
+        catch (WinDuoIpcCommunicationException ex)
+        {
+            stderr.WriteLine($"IPC communication error: {ex.Message}");
+            if (ex.OperationOutcomeUnknown)
+            {
+                stderr.WriteLine("Warning: the service may still have processed or be processing this command. Check 'winduo status' before retrying.");
+            }
+
+            return 4;
+        }
         catch (PlatformNotSupportedException ex)
         {
             stderr.WriteLine($"Platform not supported: {ex.Message}");
@@ -257,18 +267,33 @@ public sealed class CliApplication(
                     }
 
                     var name = InstanceName.Parse(args[1]);
-                    var config = await configStore.LoadAsync(cancellationToken);
-                    var remaining = config.Profiles
-                        .Where(p => !string.Equals(p.Name, name.Value, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
+                    bool removed;
+                    try
+                    {
+                        // When WinDuoService is running, removal goes through the service so active sessions are protected.
+                        removed = await serviceClient.RemoveProfileAsync(name, cancellationToken);
+                    }
+                    catch (WinDuoServiceUnavailableException)
+                    {
+                        // Service is not running: safe to edit local configuration directly.
+                        var config = await configStore.LoadAsync(cancellationToken);
+                        var remaining = config.Profiles
+                            .Where(p => !string.Equals(p.Name, name.Value, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
 
-                    if (remaining.Count == config.Profiles.Count)
+                        removed = remaining.Count != config.Profiles.Count;
+                        if (removed)
+                        {
+                            await configStore.SaveAsync(config with { Profiles = remaining }, cancellationToken);
+                        }
+                    }
+
+                    if (!removed)
                     {
                         stderr.WriteLine($"Profile '{name.Value}' not found.");
                         return 1;
                     }
 
-                    await configStore.SaveAsync(config with { Profiles = remaining }, cancellationToken);
                     stdout.WriteLine($"Removed profile '{name.Value}'.");
                     return 0;
                 }
@@ -295,14 +320,19 @@ public sealed class CliApplication(
             }
         }
 
-        var events = await serviceClient.GetLogsAsync(instance, last, cancellationToken);
-        if (events.Count == 0)
+        var result = await serviceClient.GetLogsAsync(instance, last, cancellationToken);
+        if (result.Events.Count == 0)
         {
             stdout.WriteLine("No log events recorded.");
             return 0;
         }
 
-        foreach (var e in events)
+        if (result.Truncated)
+        {
+            stderr.WriteLine($"Note: log response truncated to the {result.Events.Count} most recent event(s) out of {result.TotalAvailable} to stay within the IPC size limit.");
+        }
+
+        foreach (var e in result.Events)
         {
             stdout.WriteLine($"{e.TimestampUtc:O} [{e.Level}] ({e.InstanceName}) {e.Message}");
         }

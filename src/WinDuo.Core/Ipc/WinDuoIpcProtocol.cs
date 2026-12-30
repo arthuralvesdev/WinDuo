@@ -14,8 +14,17 @@ public static class WinDuoIpcConstants
     public const int MaxMessageBytes = 256 * 1024;
     public const string PipeDirectorySddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
+    /// <summary>Maximum time to wait when opening the named-pipe connection.</summary>
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(3);
-    public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>Maximum time for framing I/O (reading a request or writing a response).</summary>
+    public static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>Maximum time for fast query operations (ping, list, status, logs, remove-profile).</summary>
+    public static readonly TimeSpan DefaultQuickOperationTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>Maximum time for long-running lifecycle operations (start, stop, recover — e.g. first Windows profile logon).</summary>
+    public static readonly TimeSpan DefaultLongOperationTimeout = TimeSpan.FromSeconds(120);
 }
 
 public enum IpcErrorCode
@@ -48,7 +57,10 @@ public sealed record IpcResponse(
     IReadOnlyList<InstanceSummary>? Instances = null,
     InstanceSummary? Instance = null,
     SessionRuntimeInfo? Runtime = null,
-    IReadOnlyList<SessionEvent>? Logs = null);
+    IReadOnlyList<SessionEvent>? Logs = null,
+    bool LogsTruncated = false,
+    int? TotalLogsAvailable = null,
+    bool? Removed = null);
 
 public sealed class IpcProtocolException : Exception
 {
@@ -96,6 +108,36 @@ public sealed class WinDuoServiceUnavailableException : Exception
 }
 
 /// <summary>
+/// Thrown when IPC communication fails AFTER connecting to the service (timeout or broken pipe).
+/// For mutating operations (<c>start</c>, <c>stop</c>, <c>recover</c>, <c>remove-profile</c>),
+/// <see cref="OperationOutcomeUnknown"/> is <c>true</c>.
+/// </summary>
+public sealed class WinDuoIpcCommunicationException : Exception
+{
+    public bool OperationOutcomeUnknown { get; }
+
+    public WinDuoIpcCommunicationException()
+    {
+    }
+
+    public WinDuoIpcCommunicationException(string message)
+        : base(message)
+    {
+    }
+
+    public WinDuoIpcCommunicationException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+
+    public WinDuoIpcCommunicationException(string message, bool operationOutcomeUnknown, Exception? innerException = null)
+        : base(message, innerException)
+    {
+        OperationOutcomeUnknown = operationOutcomeUnknown;
+    }
+}
+
+/// <summary>
 /// Control-plane client used by <c>WinDuo.Cli</c> to talk to <c>WinDuo.Service</c>.
 /// </summary>
 public interface IWinDuoServiceClient
@@ -105,12 +147,18 @@ public interface IWinDuoServiceClient
     Task<SessionRuntimeInfo> StartInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default);
     Task StopInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default);
     Task<SessionRuntimeInfo> RecoverInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default);
-    Task<IReadOnlyList<SessionEvent>> GetLogsAsync(string? instanceName = null, int? last = null, CancellationToken cancellationToken = default);
+    Task<bool> RemoveProfileAsync(InstanceName instance, CancellationToken cancellationToken = default);
+    Task<IpcLogsResult> GetLogsAsync(string? instanceName = null, int? last = null, CancellationToken cancellationToken = default);
 }
+
+public sealed record IpcLogsResult(
+    IReadOnlyList<SessionEvent> Events,
+    bool Truncated = false,
+    int TotalAvailable = 0);
 
 public interface INamedPipeServerFactory
 {
-    NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances);
+    NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances, bool isFirstInstance = false);
 }
 
 public static class IpcFraming
@@ -121,6 +169,9 @@ public static class IpcFraming
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter() }
     };
+
+    public static int MeasureSerializedBytes<T>(T payload) =>
+        JsonSerializer.SerializeToUtf8Bytes(payload, SerializerOptions).Length;
 
     public static async Task WriteMessageAsync<T>(
         Stream stream,
@@ -187,7 +238,7 @@ public static class IpcFraming
             int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), cancellationToken);
             if (read == 0)
             {
-                throw new IpcProtocolException(IpcErrorCode.InvalidRequest, "Unexpected end of stream while reading IPC frame.");
+                throw new EndOfStreamException("Unexpected end of stream while reading IPC frame.");
             }
 
             offset += read;

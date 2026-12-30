@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.IO.Pipes;
 using System.Text;
 using WinDuo.Cli;
@@ -26,14 +27,21 @@ public sealed class IpcNamedPipeTests : IDisposable
         }
     }
 
-    private (WinDuoIpcServer Server, JsonConfigurationStore Store, string PipeName) CreateServer(int maxMessageBytes = WinDuoIpcConstants.MaxMessageBytes)
+    private (WinDuoIpcServer Server, JsonConfigurationStore Store, SessionEventJournal Journal, FakeSessionPlatform Platform, string PipeName) CreateServer(
+        int maxMessageBytes = WinDuoIpcConstants.MaxMessageBytes,
+        INamedPipeServerFactory? pipeFactory = null,
+        TimeSpan? ioTimeout = null,
+        TimeSpan? quickOpTimeout = null,
+        TimeSpan? longOpTimeout = null,
+        TimeSpan? initialBackoff = null)
     {
         string pipeName = $"winduo-test-{Guid.NewGuid():N}";
         var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
         var journal = new SessionEventJournal();
+        var platform = new FakeSessionPlatform();
         var orchestrator = new SessionOrchestrator(
             new PortAllocator(),
-            new FakeSessionPlatform(),
+            platform,
             new FakeProcessRunner(),
             new FakeRdpAdapter(),
             new FakeStreamingHost(),
@@ -44,29 +52,35 @@ public sealed class IpcNamedPipeTests : IDisposable
         var manager = new InstanceManager(store, orchestrator, journal);
         var server = new WinDuoIpcServer(
             manager,
-            new CrossPlatformPipeServerFactory(),
-            new WinDuoIpcServerOptions(PipeName: pipeName, MaxMessageBytes: maxMessageBytes, RequestTimeout: TimeSpan.FromSeconds(5)));
+            pipeFactory ?? new CrossPlatformPipeServerFactory(),
+            new WinDuoIpcServerOptions(
+                PipeName: pipeName,
+                MaxMessageBytes: maxMessageBytes,
+                IoTimeout: ioTimeout ?? TimeSpan.FromSeconds(5),
+                QuickOperationTimeout: quickOpTimeout ?? TimeSpan.FromSeconds(5),
+                LongOperationTimeout: longOpTimeout ?? TimeSpan.FromSeconds(10),
+                InitialErrorBackoff: initialBackoff ?? TimeSpan.FromMilliseconds(25),
+                MaxErrorBackoff: TimeSpan.FromMilliseconds(100)),
+            journal);
 
-        return (server, store, pipeName);
+        return (server, store, journal, platform, pipeName);
     }
 
     [Fact]
     public async Task RealPipe_StartOnOneConnection_VisibleOnAnotherConnectionViaCli()
     {
-        var (server, store, pipeName) = CreateServer();
+        var (server, store, _, _, pipeName) = CreateServer();
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
 
         try
         {
-            // Connection 1: CLI starts winduo-seat1
             var out1 = new StringWriter();
             var err1 = new StringWriter();
             var cli1 = new CliApplication(new WinDuoIpcClient(pipeName), store, out1, err1);
             Assert.Equal(0, await cli1.RunAsync(["start", "winduo-seat1"]));
             Assert.Contains("Started 'winduo-seat1'", out1.ToString(), StringComparison.Ordinal);
 
-            // Connection 2: fresh CLI instance queries status, list, and logs
             var out2 = new StringWriter();
             var err2 = new StringWriter();
             var cli2 = new CliApplication(new WinDuoIpcClient(pipeName), store, out2, err2);
@@ -79,7 +93,6 @@ public sealed class IpcNamedPipeTests : IDisposable
             Assert.Contains("127.0.0.2", output2, StringComparison.Ordinal);
             Assert.Contains("Starting session.", output2, StringComparison.Ordinal);
 
-            // Connection 3: fresh CLI instance recovers and stops
             var out3 = new StringWriter();
             var err3 = new StringWriter();
             var cli3 = new CliApplication(new WinDuoIpcClient(pipeName), store, out3, err3);
@@ -94,6 +107,254 @@ public sealed class IpcNamedPipeTests : IDisposable
             await cts.CancelAsync();
             await serverTask;
         }
+    }
+
+    [Fact]
+    public async Task RealPipe_DelayedNextInstanceFactory_KeepsSocketAliveDeterministically()
+    {
+        // Deterministic test for item 1: delaying creation of the next listening instance by 120ms
+        // would close the shared Unix socket if the accepted pipe were disposed before the next
+        // listener opened. Because RunAsync opens the next listener BEFORE dispatching/disposing
+        // the accepted pipe, sequential and concurrent clients always succeed.
+        var factory = new DelayedPipeServerFactory(TimeSpan.FromMilliseconds(120));
+        var (server, _, _, _, pipeName) = CreateServer(pipeFactory: factory);
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(pipeName);
+            var t1 = client.ListInstancesAsync();
+            var t2 = client.ListInstancesAsync();
+            var t3 = client.ListInstancesAsync();
+
+            var results = await Task.WhenAll(t1, t2, t3);
+            Assert.All(results, r => Assert.Single(r));
+            Assert.True(factory.FirstInstanceFlags[0]);
+            Assert.All(factory.FirstInstanceFlags.Skip(1), flag => Assert.False(flag));
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_FullJournal2000Events_TruncatesToMostRecentFittingEvents()
+    {
+        var (server, store, journal, _, pipeName) = CreateServer();
+        string padding = new('x', 110);
+        for (int i = 0; i < 2000; i++)
+        {
+            journal.Record("winduo-seat1", SessionEventLevel.Info, $"evt-{i:D4}-{padding}");
+        }
+
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(pipeName);
+            var result = await client.GetLogsAsync("winduo-seat1", last: 2000);
+
+            Assert.True(result.Truncated);
+            Assert.Equal(2000, result.TotalAvailable);
+            Assert.InRange(result.Events.Count, 100, 1999);
+            Assert.Contains("evt-1999-", result.Events[^1].Message, StringComparison.Ordinal);
+
+            // CLI surfaces the truncation notice on stderr.
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            var cli = new CliApplication(client, store, stdout, stderr);
+            Assert.Equal(0, await cli.RunAsync(["logs", "winduo-seat1", "--last", "2000"]));
+            Assert.Contains("truncated", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_OversizedNonLogResponse_ReturnsStructuredMessageTooLargeError()
+    {
+        // Tight server response limit so 'list' (which serializes a full profile) exceeds it.
+        var (server, _, _, _, pipeName) = CreateServer(maxMessageBytes: 220);
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(pipeName, maxMessageBytes: 4096);
+            var response = await client.SendRawAsync(new IpcRequest(WinDuoIpcConstants.ProtocolVersion, "list"));
+            Assert.False(response.Ok);
+            Assert.Equal(IpcErrorCode.MessageTooLarge, response.ErrorCode);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_SlowStartExceedingIoTimeout_SucceedsWithinLongOperationTimeout()
+    {
+        var (server, _, _, platform, pipeName) = CreateServer(
+            ioTimeout: TimeSpan.FromMilliseconds(150),
+            quickOpTimeout: TimeSpan.FromMilliseconds(200),
+            longOpTimeout: TimeSpan.FromSeconds(3));
+
+        // EnsureSession takes longer than ioTimeout (150ms), simulating slow first Windows logon.
+        platform.EnsureSessionDelay = TimeSpan.FromMilliseconds(350);
+
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(
+                pipeName,
+                ioTimeout: TimeSpan.FromMilliseconds(150),
+                quickOperationTimeout: TimeSpan.FromMilliseconds(200),
+                longOperationTimeout: TimeSpan.FromSeconds(3));
+
+            var runtime = await client.StartInstanceAsync(InstanceName.Parse("winduo-seat1"));
+            Assert.Equal(SessionState.Running, runtime.State);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_RemoveProfile_RefusedWhileSessionActiveViaService_AllowedAfterStop()
+    {
+        var (server, store, _, _, pipeName) = CreateServer();
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(pipeName);
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            var cli = new CliApplication(client, store, stdout, stderr);
+
+            Assert.Equal(0, await cli.RunAsync(["start", "winduo-seat1"]));
+
+            // Must NOT remove active profile while service has it running.
+            Assert.Equal(1, await cli.RunAsync(["config", "remove-profile", "winduo-seat1"]));
+            Assert.Contains("Stop it first", stderr.ToString(), StringComparison.Ordinal);
+
+            // Still present in config.
+            var cfg = await store.LoadAsync();
+            Assert.Contains(cfg.Profiles, p => p.Name == "winduo-seat1");
+
+            // Stop and remove via service -> succeeds.
+            Assert.Equal(0, await cli.RunAsync(["stop", "winduo-seat1"]));
+            Assert.Equal(0, await cli.RunAsync(["config", "remove-profile", "winduo-seat1"]));
+            var cfgAfter = await store.LoadAsync();
+            Assert.DoesNotContain(cfgAfter.Profiles, p => p.Name == "winduo-seat1");
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_TransientWin32AndIoExceptions_LoggedWithBackoffWithoutCrashingServer()
+    {
+        var factory = new FlakyPipeServerFactory([new Win32Exception(231, "simulated pipe busy"), new IOException("simulated transient IO")]);
+        var (server, _, journal, _, pipeName) = CreateServer(pipeFactory: factory, initialBackoff: TimeSpan.FromMilliseconds(20));
+        using var cts = new CancellationTokenSource();
+        Task serverTask = server.RunAsync(cts.Token);
+
+        try
+        {
+            var client = new WinDuoIpcClient(pipeName);
+            // First request triggers pre-allocation of next listener (which throws Win32Exception),
+            // loop recovers after backoff and serves the second request cleanly.
+            var first = await client.ListInstancesAsync();
+            Assert.Single(first);
+
+            var second = await client.ListInstancesAsync();
+            Assert.Single(second);
+
+            var third = await client.ListInstancesAsync();
+            Assert.Single(third);
+
+            Assert.Contains(journal.Snapshot("ipc"), e => e.Level == SessionEventLevel.Warning);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task RealPipe_PostConnectDropOrTimeout_ReturnsExitCode4WithUnknownOutcomeWarning()
+    {
+        string dropPipe = $"winduo-drop-{Guid.NewGuid():N}";
+        using var dropServer = new NamedPipeServerStream(dropPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        Task acceptDrop = Task.Run(async () =>
+        {
+            await dropServer.WaitForConnectionAsync();
+            // Read request then abruptly close without replying -> simulates mid-operation crash/drop.
+            _ = await IpcFraming.ReadMessageAsync<IpcRequest>(dropServer);
+            dropServer.Dispose();
+        });
+
+        var store = new JsonConfigurationStore(Path.Combine(_dir, "winduo.json"));
+        var out1 = new StringWriter();
+        var err1 = new StringWriter();
+        var cli1 = new CliApplication(new WinDuoIpcClient(dropPipe), store, out1, err1);
+
+        int dropCode = await cli1.RunAsync(["start", "winduo-seat1"]);
+        await acceptDrop;
+        Assert.Equal(4, dropCode);
+        Assert.Contains("IPC communication error", err1.ToString(), StringComparison.Ordinal);
+        Assert.Contains("winduo status", err1.ToString(), StringComparison.Ordinal);
+
+        // Now test post-connect timeout.
+        string stallPipe = $"winduo-stall-{Guid.NewGuid():N}";
+        using var stallCts = new CancellationTokenSource();
+        using var stallServer = new NamedPipeServerStream(stallPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        Task acceptStall = Task.Run(async () =>
+        {
+            await stallServer.WaitForConnectionAsync(stallCts.Token);
+            _ = await IpcFraming.ReadMessageAsync<IpcRequest>(stallServer, cancellationToken: stallCts.Token);
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), stallCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected cleanup.
+            }
+        });
+
+        var out2 = new StringWriter();
+        var err2 = new StringWriter();
+        var fastTimeoutClient = new WinDuoIpcClient(
+            stallPipe,
+            ioTimeout: TimeSpan.FromMilliseconds(100),
+            longOperationTimeout: TimeSpan.FromMilliseconds(100));
+        var cli2 = new CliApplication(fastTimeoutClient, store, out2, err2);
+
+        int stallCode = await cli2.RunAsync(["stop", "winduo-seat1"]);
+        await stallCts.CancelAsync();
+        await acceptStall;
+        Assert.Equal(4, stallCode);
+        Assert.Contains("Timed out", err2.ToString(), StringComparison.Ordinal);
+        Assert.Contains("winduo status", err2.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -117,7 +378,7 @@ public sealed class IpcNamedPipeTests : IDisposable
     [Fact]
     public async Task RealPipe_InvalidJsonMessage_ReturnsInvalidRequestAndServerStaysHealthy()
     {
-        var (server, _, pipeName) = CreateServer();
+        var (server, _, _, _, pipeName) = CreateServer();
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
 
@@ -138,7 +399,6 @@ public sealed class IpcNamedPipeTests : IDisposable
                 Assert.Equal(IpcErrorCode.InvalidRequest, response.ErrorCode);
             }
 
-            // Prove server is still healthy after malformed message
             var list = await new WinDuoIpcClient(pipeName).ListInstancesAsync();
             Assert.Single(list);
         }
@@ -152,7 +412,7 @@ public sealed class IpcNamedPipeTests : IDisposable
     [Fact]
     public async Task RealPipe_MessageTooLarge_RejectedImmediatelyAndServerStaysHealthy()
     {
-        var (server, _, pipeName) = CreateServer(maxMessageBytes: 1024);
+        var (server, _, _, _, pipeName) = CreateServer(maxMessageBytes: 1024);
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
 
@@ -162,7 +422,6 @@ public sealed class IpcNamedPipeTests : IDisposable
             {
                 await raw.ConnectAsync(3000);
                 byte[] header = new byte[4];
-                // Claim a 10 MiB payload without sending it — server must reject from header alone.
                 BinaryPrimitives.WriteUInt32LittleEndian(header, 10 * 1024 * 1024);
                 await raw.WriteAsync(header);
                 await raw.FlushAsync();
@@ -185,7 +444,7 @@ public sealed class IpcNamedPipeTests : IDisposable
     [Fact]
     public async Task RealPipe_IncompatibleProtocolVersion_ReturnsUnsupportedVersion()
     {
-        var (server, _, pipeName) = CreateServer();
+        var (server, _, _, _, pipeName) = CreateServer();
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
 
@@ -207,7 +466,7 @@ public sealed class IpcNamedPipeTests : IDisposable
     [Fact]
     public async Task RealPipe_ConcurrentRequests_AllSucceedCleanly()
     {
-        var (server, _, pipeName) = CreateServer();
+        var (server, _, _, _, pipeName) = CreateServer();
         using var cts = new CancellationTokenSource();
         Task serverTask = server.RunAsync(cts.Token);
 
@@ -239,6 +498,43 @@ public sealed class IpcNamedPipeTests : IDisposable
         {
             await cts.CancelAsync();
             await serverTask;
+        }
+    }
+
+    private sealed class DelayedPipeServerFactory(TimeSpan subsequentDelay) : INamedPipeServerFactory
+    {
+        private readonly CrossPlatformPipeServerFactory _inner = new();
+        public List<bool> FirstInstanceFlags { get; } = [];
+
+        public NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances, bool isFirstInstance = false)
+        {
+            lock (FirstInstanceFlags)
+            {
+                FirstInstanceFlags.Add(isFirstInstance);
+            }
+
+            if (!isFirstInstance)
+            {
+                Thread.Sleep(subsequentDelay);
+            }
+
+            return _inner.CreateServerStream(pipeName, maxServerInstances, isFirstInstance);
+        }
+    }
+
+    private sealed class FlakyPipeServerFactory(IEnumerable<Exception> subsequentFailures) : INamedPipeServerFactory
+    {
+        private readonly CrossPlatformPipeServerFactory _inner = new();
+        private readonly Queue<Exception> _failures = new(subsequentFailures);
+
+        public NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances, bool isFirstInstance = false)
+        {
+            if (!isFirstInstance && _failures.TryDequeue(out var ex))
+            {
+                throw ex;
+            }
+
+            return _inner.CreateServerStream(pipeName, maxServerInstances, isFirstInstance);
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO.Pipes;
 using WinDuo.Core.Domain;
 using WinDuo.Core.Services;
@@ -6,37 +7,52 @@ namespace WinDuo.Core.Ipc;
 
 /// <summary>
 /// Cross-platform named pipe factory (Linux/macOS Unix domain socket pipes restricted to current user).
-/// Windows uses <c>WindowsPipeServerFactory</c> with SID-based SYSTEM/Administrators ACL and
-/// <c>PIPE_REJECT_REMOTE_CLIENTS</c>.
+/// Windows uses <c>WindowsPipeServerFactory</c> with SID-based SYSTEM/Administrators ACL,
+/// <c>PIPE_REJECT_REMOTE_CLIENTS</c>, and <c>FILE_FLAG_FIRST_PIPE_INSTANCE</c>.
 /// </summary>
 public sealed class CrossPlatformPipeServerFactory : INamedPipeServerFactory
 {
-    public NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances) =>
-        new(
+    public NamedPipeServerStream CreateServerStream(string pipeName, int maxServerInstances, bool isFirstInstance = false)
+    {
+        _ = isFirstInstance;
+        return new NamedPipeServerStream(
             pipeName,
             PipeDirection.InOut,
             maxServerInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    }
 }
 
 public sealed record WinDuoIpcServerOptions(
     string PipeName = WinDuoIpcConstants.DefaultPipeName,
     int MaxServerInstances = NamedPipeServerStream.MaxAllowedServerInstances,
     int MaxMessageBytes = WinDuoIpcConstants.MaxMessageBytes,
-    TimeSpan? RequestTimeout = null);
+    TimeSpan? IoTimeout = null,
+    TimeSpan? QuickOperationTimeout = null,
+    TimeSpan? LongOperationTimeout = null,
+    TimeSpan? InitialErrorBackoff = null,
+    TimeSpan? MaxErrorBackoff = null);
 
 /// <summary>
-/// Named-pipe IPC server hosted by <c>WinDuo.Service</c>. Handles concurrent client requests,
-/// enforces protocol version and payload size limits, and dispatches to <see cref="InstanceManager"/>.
+/// Named-pipe IPC server hosted by <c>WinDuo.Service</c>.
+/// Maintains at least one listening pipe instance open at all times so the underlying Unix socket
+/// or Windows pipe endpoint never closes between concurrent accepts, separates I/O timeout from
+/// operation timeout, truncates oversized log responses to the most recent fitting events, and
+/// applies bounded backoff on transient <see cref="IOException"/>/<see cref="Win32Exception"/>.
 /// </summary>
 public sealed class WinDuoIpcServer(
     InstanceManager instanceManager,
     INamedPipeServerFactory pipeFactory,
-    WinDuoIpcServerOptions? options = null)
+    WinDuoIpcServerOptions? options = null,
+    SessionEventJournal? journal = null)
 {
     private readonly WinDuoIpcServerOptions _options = options ?? new WinDuoIpcServerOptions();
-    private readonly TimeSpan _requestTimeout = options?.RequestTimeout ?? WinDuoIpcConstants.DefaultRequestTimeout;
+    private readonly TimeSpan _ioTimeout = options?.IoTimeout ?? WinDuoIpcConstants.DefaultIoTimeout;
+    private readonly TimeSpan _quickOpTimeout = options?.QuickOperationTimeout ?? WinDuoIpcConstants.DefaultQuickOperationTimeout;
+    private readonly TimeSpan _longOpTimeout = options?.LongOperationTimeout ?? WinDuoIpcConstants.DefaultLongOperationTimeout;
+    private readonly TimeSpan _initialBackoff = options?.InitialErrorBackoff ?? TimeSpan.FromMilliseconds(100);
+    private readonly TimeSpan _maxBackoff = options?.MaxErrorBackoff ?? TimeSpan.FromSeconds(5);
 
     public string PipeName => _options.PipeName;
 
@@ -45,82 +61,132 @@ public sealed class WinDuoIpcServer(
         var activeHandlers = new List<Task>();
         var lockObj = new Lock();
 
-        while (!cancellationToken.IsCancellationRequested)
+        // Create the very first pipe instance with isFirstInstance: true (FILE_FLAG_FIRST_PIPE_INSTANCE on Windows).
+        // If another process already owns the pipe, fail loudly on startup.
+        NamedPipeServerStream? listening = pipeFactory.CreateServerStream(_options.PipeName, _options.MaxServerInstances, isFirstInstance: true);
+        TimeSpan currentBackoff = _initialBackoff;
+
+        try
         {
-            NamedPipeServerStream? server = null;
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                server = pipeFactory.CreateServerStream(_options.PipeName, _options.MaxServerInstances);
-                await server.WaitForConnectionAsync(cancellationToken);
-
-                NamedPipeServerStream connectedPipe = server;
-                server = null;
-
-                Task handler = Task.Run(async () =>
+                try
                 {
-                    await using (connectedPipe)
+                    if (listening is null)
                     {
-                        await HandleConnectionAsync(connectedPipe, cancellationToken);
+                        listening = pipeFactory.CreateServerStream(_options.PipeName, _options.MaxServerInstances, isFirstInstance: false);
                     }
-                }, CancellationToken.None);
 
-                lock (lockObj)
-                {
-                    activeHandlers.RemoveAll(t => t.IsCompleted);
-                    activeHandlers.Add(handler);
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                if (server is not null)
-                {
-                    await server.DisposeAsync();
-                }
+                    await listening.WaitForConnectionAsync(cancellationToken);
+                    currentBackoff = _initialBackoff;
 
-                break;
-            }
-            catch (IOException)
-            {
-                if (server is not null)
+                    // Keep the endpoint continuously alive: open the NEXT listening instance BEFORE
+                    // handing off the accepted pipe to a background handler that will dispose it.
+                    NamedPipeServerStream accepted = listening;
+                    listening = null;
+
+                    try
+                    {
+                        listening = pipeFactory.CreateServerStream(_options.PipeName, _options.MaxServerInstances, isFirstInstance: false);
+                    }
+                    catch (Exception ex) when (ex is IOException or Win32Exception)
+                    {
+                        journal?.Record("ipc", SessionEventLevel.Warning, $"Failed to pre-allocate next pipe listener: {ex.Message}");
+                        listening = null;
+                    }
+
+                    Task handler = Task.Run(async () =>
+                    {
+                        await using (accepted)
+                        {
+                            await HandleConnectionAsync(accepted, cancellationToken);
+                        }
+                    }, CancellationToken.None);
+
+                    lock (lockObj)
+                    {
+                        activeHandlers.RemoveAll(t => t.IsCompleted);
+                        activeHandlers.Add(handler);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    await server.DisposeAsync();
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or Win32Exception)
+                {
+                    journal?.Record("ipc", SessionEventLevel.Warning, $"IPC listener error ({ex.GetType().Name}): {ex.Message}. Backing off {currentBackoff.TotalMilliseconds:0}ms.");
+                    if (listening is not null)
+                    {
+                        await listening.DisposeAsync();
+                        listening = null;
+                    }
+
+                    try
+                    {
+                        await Task.Delay(currentBackoff, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    long doubledMs = Math.Min((long)(currentBackoff.TotalMilliseconds * 2), (long)_maxBackoff.TotalMilliseconds);
+                    currentBackoff = TimeSpan.FromMilliseconds(Math.Max(doubledMs, 10));
                 }
             }
         }
-
-        Task[] remaining;
-        lock (lockObj)
+        finally
         {
-            remaining = [.. activeHandlers];
-        }
-
-        if (remaining.Length > 0)
-        {
-            try
+            if (listening is not null)
             {
-                await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                await listening.DisposeAsync();
             }
-            catch (TimeoutException)
+
+            Task[] remaining;
+            lock (lockObj)
             {
-                // Bounded shutdown wait elapsed.
+                remaining = [.. activeHandlers];
+            }
+
+            if (remaining.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                }
+                catch (TimeoutException)
+                {
+                    // Bounded shutdown wait elapsed.
+                }
             }
         }
     }
 
     private async Task HandleConnectionAsync(NamedPipeServerStream pipe, CancellationToken shutdownToken)
     {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-        cts.CancelAfter(_requestTimeout);
-
         IpcResponse response;
         try
         {
-            var request = await IpcFraming.ReadMessageAsync<IpcRequest>(pipe, _options.MaxMessageBytes, cts.Token);
-            response = await DispatchAsync(request, cts.Token);
+            IpcRequest request;
+            using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
+            {
+                readCts.CancelAfter(_ioTimeout);
+                request = await IpcFraming.ReadMessageAsync<IpcRequest>(pipe, _options.MaxMessageBytes, readCts.Token);
+            }
+
+            TimeSpan opTimeout = IsLongOperation(request.Command) ? _longOpTimeout : _quickOpTimeout;
+            using var opCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            opCts.CancelAfter(opTimeout);
+            response = await DispatchAsync(request, opCts.Token);
         }
         catch (IpcProtocolException ex)
         {
             response = Error(ex.ErrorCode, ex.Message);
+        }
+        catch (EndOfStreamException)
+        {
+            return;
         }
         catch (OperationCanceledException)
         {
@@ -133,21 +199,41 @@ public sealed class WinDuoIpcServer(
             response = Error(IpcErrorCode.InternalError, ex.Message);
         }
 
+        await WriteResponseSafeAsync(pipe, response, shutdownToken);
+    }
+
+    private async Task WriteResponseSafeAsync(NamedPipeServerStream pipe, IpcResponse response, CancellationToken shutdownToken)
+    {
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+        writeCts.CancelAfter(_ioTimeout);
+
         try
         {
-            await IpcFraming.WriteMessageAsync(pipe, response, _options.MaxMessageBytes, cts.Token);
+            await IpcFraming.WriteMessageAsync(pipe, response, _options.MaxMessageBytes, writeCts.Token);
             if (OperatingSystem.IsWindows())
             {
                 pipe.WaitForPipeDrain();
             }
         }
-        catch (IOException)
+        catch (IpcProtocolException ex) when (ex.ErrorCode == IpcErrorCode.MessageTooLarge)
         {
-            // Client disconnected before reading the response.
+            var fallback = Error(IpcErrorCode.MessageTooLarge, ex.Message);
+            try
+            {
+                await IpcFraming.WriteMessageAsync(pipe, fallback, _options.MaxMessageBytes, writeCts.Token);
+                if (OperatingSystem.IsWindows())
+                {
+                    pipe.WaitForPipeDrain();
+                }
+            }
+            catch (Exception inner) when (inner is IOException or OperationCanceledException or IpcProtocolException)
+            {
+                // Best-effort structured error delivery failed.
+            }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or OperationCanceledException)
         {
-            // Service shutting down or write timed out.
+            // Client disconnected or shutdown/timeout elapsed.
         }
     }
 
@@ -211,10 +297,17 @@ public sealed class WinDuoIpcServer(
                         return new IpcResponse(WinDuoIpcConstants.ProtocolVersion, Ok: true, Runtime: runtime);
                     }
 
+                case "remove-profile":
+                    {
+                        var name = ParseRequiredInstance(request.InstanceName);
+                        bool removed = await instanceManager.RemoveProfileAsync(name, cancellationToken);
+                        return new IpcResponse(WinDuoIpcConstants.ProtocolVersion, Ok: true, Removed: removed);
+                    }
+
                 case "logs":
                     {
-                        var logs = instanceManager.GetLogs(request.InstanceName, request.LastLogs);
-                        return new IpcResponse(WinDuoIpcConstants.ProtocolVersion, Ok: true, Logs: logs);
+                        var all = instanceManager.GetLogs(request.InstanceName, request.LastLogs);
+                        return BuildFittedLogsResponse(all);
                     }
 
                 default:
@@ -238,6 +331,59 @@ public sealed class WinDuoIpcServer(
             return Error(IpcErrorCode.InvalidOperation, ex.Message);
         }
     }
+
+    private IpcResponse BuildFittedLogsResponse(IReadOnlyList<SessionEvent> events)
+    {
+        var full = new IpcResponse(
+            WinDuoIpcConstants.ProtocolVersion,
+            Ok: true,
+            Logs: events,
+            LogsTruncated: false,
+            TotalLogsAvailable: events.Count);
+
+        if (IpcFraming.MeasureSerializedBytes(full) <= _options.MaxMessageBytes)
+        {
+            return full;
+        }
+
+        // Binary search for the largest suffix (most recent events) that fits inside MaxMessageBytes.
+        int lo = 0;
+        int hi = events.Count;
+        IpcResponse best = new(
+            WinDuoIpcConstants.ProtocolVersion,
+            Ok: true,
+            Logs: [],
+            LogsTruncated: true,
+            TotalLogsAvailable: events.Count);
+
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) / 2);
+            IReadOnlyList<SessionEvent> slice = mid == 0 ? [] : events.Skip(events.Count - mid).ToList();
+            var candidate = new IpcResponse(
+                WinDuoIpcConstants.ProtocolVersion,
+                Ok: true,
+                Logs: slice,
+                LogsTruncated: true,
+                TotalLogsAvailable: events.Count);
+
+            if (IpcFraming.MeasureSerializedBytes(candidate) <= _options.MaxMessageBytes)
+            {
+                best = candidate;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return best;
+    }
+
+    private static bool IsLongOperation(string? command) =>
+        command is not null &&
+        command.ToLowerInvariant() is "start" or "stop" or "recover";
 
     private static InstanceName ParseRequiredInstance(string? raw)
     {

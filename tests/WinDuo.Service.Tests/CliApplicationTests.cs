@@ -41,8 +41,14 @@ public sealed class CliApplicationTests : IDisposable
         public Task<SessionRuntimeInfo> RecoverInstanceAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
             manager.RecoverInstanceAsync(instance, cancellationToken);
 
-        public Task<IReadOnlyList<SessionEvent>> GetLogsAsync(string? instanceName = null, int? last = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(manager.GetLogs(instanceName, last));
+        public Task<bool> RemoveProfileAsync(InstanceName instance, CancellationToken cancellationToken = default) =>
+            manager.RemoveProfileAsync(instance, cancellationToken);
+
+        public Task<IpcLogsResult> GetLogsAsync(string? instanceName = null, int? last = null, CancellationToken cancellationToken = default)
+        {
+            var events = manager.GetLogs(instanceName, last);
+            return Task.FromResult(new IpcLogsResult(events, Truncated: false, TotalAvailable: events.Count));
+        }
     }
 
     private (CliApplication Cli, StringWriter Out, StringWriter Err) CreateCli(bool supportedOs = true)
