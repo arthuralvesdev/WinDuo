@@ -221,8 +221,7 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
         if (spec.EnvironmentVariables is { Count: > 0 })
         {
-            throw new NotSupportedException(
-                "Custom EnvironmentVariables overrides are not yet supported for cross-session CreateProcessAsUserW launches.");
+            WindowsEnvironmentBlockBuilder.ValidateOverrides(spec.EnvironmentVariables);
         }
 
         if (!WindowsNativeMethods.WTSQueryUserToken(sessionId, out IntPtr userToken))
@@ -232,6 +231,7 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
         IntPtr primaryToken = IntPtr.Zero;
         IntPtr environmentBlock = IntPtr.Zero;
+        GCHandle mergedEnvironmentPin = default;
         try
         {
             if (!WindowsNativeMethods.DuplicateTokenEx(
@@ -248,6 +248,18 @@ public sealed class WindowsProcessRunner : IProcessRunner
             if (!WindowsNativeMethods.CreateEnvironmentBlock(out environmentBlock, primaryToken, inherit: false))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateEnvironmentBlock failed for session {sessionId}.");
+            }
+
+            IntPtr effectiveEnvironment = environmentBlock;
+            if (spec.EnvironmentVariables is { Count: > 0 })
+            {
+                char[] rawUserBlock = ReadUnicodeEnvironmentBlock(environmentBlock);
+                var baseEnvironment = WindowsEnvironmentBlockBuilder.ParseBlock(rawUserBlock);
+                char[] mergedChars = WindowsEnvironmentBlockBuilder.BuildUnicodeBlockChars(
+                    baseEnvironment,
+                    spec.EnvironmentVariables);
+                mergedEnvironmentPin = GCHandle.Alloc(mergedChars, GCHandleType.Pinned);
+                effectiveEnvironment = mergedEnvironmentPin.AddrOfPinnedObject();
             }
 
             var startupInfo = new WindowsNativeMethods.StartupInfo
@@ -267,7 +279,7 @@ public sealed class WindowsProcessRunner : IProcessRunner
                     IntPtr.Zero,
                     inheritHandles: false,
                     flags,
-                    environmentBlock,
+                    effectiveEnvironment,
                     spec.WorkingDirectory,
                     ref startupInfo,
                     out var procInfo))
@@ -297,6 +309,11 @@ public sealed class WindowsProcessRunner : IProcessRunner
         }
         finally
         {
+            if (mergedEnvironmentPin.IsAllocated)
+            {
+                mergedEnvironmentPin.Free();
+            }
+
             if (environmentBlock != IntPtr.Zero)
             {
                 WindowsNativeMethods.DestroyEnvironmentBlock(environmentBlock);
@@ -309,6 +326,29 @@ public sealed class WindowsProcessRunner : IProcessRunner
 
             WindowsNativeMethods.CloseHandle(userToken);
         }
+    }
+
+    private static char[] ReadUnicodeEnvironmentBlock(IntPtr environmentBlock)
+    {
+        const int maxChars = 512 * 1024;
+        var chars = new List<char>(1024);
+
+        for (int i = 0; i < maxChars; i++)
+        {
+            char c = unchecked((char)Marshal.ReadInt16(environmentBlock, i * sizeof(char)));
+            chars.Add(c);
+            if (c == '\0' && (i == 0 || chars[i - 1] == '\0'))
+            {
+                if (i == 0)
+                {
+                    chars.Add('\0');
+                }
+
+                break;
+            }
+        }
+
+        return [.. chars];
     }
 
     private static void EnsureWindows()
