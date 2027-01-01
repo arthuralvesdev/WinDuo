@@ -18,6 +18,7 @@ internal static partial class WindowsNativeMethods
     internal static readonly IntPtr HkeyLocalMachine = new(unchecked((int)0x80000002));
     internal static readonly IntPtr HkeyUsers = new(unchecked((int)0x80000003));
     internal const uint KeyRead = 0x20019;
+    internal const uint KeySetValue = 0x0002;
     internal const uint RegSz = 1;
     internal const uint RegExpandSz = 2;
     internal const uint RegDword = 4;
@@ -256,6 +257,15 @@ internal static partial class WindowsNativeMethods
         out uint type,
         IntPtr data,
         ref uint dataSize);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial int RegSetValueExW(
+        IntPtr hKey,
+        string? valueName,
+        uint reserved,
+        uint type,
+        ref int data,
+        uint dataSize);
 
     [LibraryImport("advapi32.dll")]
     internal static partial int RegCloseKey(IntPtr hKey);

@@ -3,21 +3,23 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
+using WinDuo.Core.Services;
 using WinDuo.Windows.Native;
 
 namespace WinDuo.Windows;
 
 /// <summary>
 /// Windows Terminal Services (WTS) implementation of <see cref="ISessionPlatform"/>.
-/// Resolves user profile paths via <c>GetUserProfileDirectoryW</c> and reads per-session DPI from
-/// <c>HKU\&lt;SID&gt;\Control Panel\Desktop\WindowMetrics\AppliedDPI</c>. Never invents a fake 100%
-/// value when DPI cannot be read, and explicitly reports runtime DPI normalization as
-/// <see cref="DpiNormalizationOutcome.NotImplemented"/>.
+/// Resolves user profile paths via <c>GetUserProfileDirectoryW</c>, reads per-session DPI from
+/// <c>HKU\&lt;SID&gt;\Control Panel\Desktop\WindowMetrics\AppliedDPI</c>, and normalizes DPI
+/// strictly for WinDuo-managed <c>winduo-*</c> sessions via <see cref="SessionDpiNormalizer"/>
+/// with mandatory read-back verification (#4). Never invents a fake 100% value when DPI cannot be read.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) : ISessionPlatform
 {
     private readonly TimeSpan _sessionWaitTimeout = sessionWaitTimeout ?? TimeSpan.FromSeconds(20);
+    private readonly WindowsSessionDpiBackend _dpiBackend = new();
 
     public bool IsSupportedOnCurrentOs => OperatingSystem.IsWindows();
 
@@ -78,41 +80,14 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
     public Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
-        string? sid = TryGetSessionUserSid(windowsSessionId);
-        if (string.IsNullOrWhiteSpace(sid))
-        {
-            return Task.FromResult<int?>(null);
-        }
-
-        int? dpi = WindowsRegistryReader.ReadDword(
-            WindowsNativeMethods.HkeyUsers,
-            $@"{sid}\Control Panel\Desktop\WindowMetrics",
-            "AppliedDPI")
-            ?? WindowsRegistryReader.ReadDword(
-                WindowsNativeMethods.HkeyUsers,
-                $@"{sid}\Control Panel\Desktop",
-                "LogPixels");
-
-        if (dpi is null or <= 0)
-        {
-            return Task.FromResult<int?>(null);
-        }
-
-        int percent = (int)Math.Round(dpi.Value * 100.0 / 96.0);
-        return Task.FromResult<int?>(percent);
+        return Task.FromResult(QueryDpiScaleCore(windowsSessionId));
     }
 
     public Task<DpiNormalizationResult> NormalizeDpiAsync(int windowsSessionId, int targetDpiScalePercent, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
-        ArgumentOutOfRangeException.ThrowIfLessThan(targetDpiScalePercent, 100);
-        _ = windowsSessionId;
-
-        // Live per-session DPI mutation via DisplayConfigSetDeviceInfo is not implemented yet.
-        // SlimFreeRDP requests /scale-desktop:100 on connect; report NotImplemented instead of faking success.
-        return Task.FromResult(new DpiNormalizationResult(
-            DpiNormalizationOutcome.NotImplemented,
-            "Live DisplayConfig DPI mutation is not yet implemented; initial scaling relies on SlimFreeRDP /scale-desktop."));
+        var result = SessionDpiNormalizer.Normalize(_dpiBackend, windowsSessionId, targetDpiScalePercent);
+        return Task.FromResult(result);
     }
 
     public Task LogoffSessionAsync(int windowsSessionId, CancellationToken cancellationToken = default)
@@ -281,6 +256,74 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
             WindowsNativeMethods.WtsConnectStateClass.Disconnected => DesktopAccessState.Disconnected,
             _ => DesktopAccessState.Disconnected
         };
+
+    private static int? QueryDpiScaleCore(int windowsSessionId)
+    {
+        string? sid = TryGetSessionUserSid(windowsSessionId);
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            return null;
+        }
+
+        int? dpi = WindowsRegistryReader.ReadDword(
+            WindowsNativeMethods.HkeyUsers,
+            $@"{sid}\Control Panel\Desktop\WindowMetrics",
+            "AppliedDPI")
+            ?? WindowsRegistryReader.ReadDword(
+                WindowsNativeMethods.HkeyUsers,
+                $@"{sid}\Control Panel\Desktop",
+                "LogPixels");
+
+        if (dpi is null or <= 0)
+        {
+            return null;
+        }
+
+        return (int)Math.Round(dpi.Value * 100.0 / 96.0);
+    }
+
+    private sealed class WindowsSessionDpiBackend : ISessionDpiBackend
+    {
+        public string? QuerySessionAccountName(int windowsSessionId) =>
+            QuerySessionUserName(windowsSessionId);
+
+        public int? QuerySessionDpiPercent(int windowsSessionId) =>
+            QueryDpiScaleCore(windowsSessionId);
+
+        public bool TryApplySessionDpi(int windowsSessionId, int dpiPixels, out string? error)
+        {
+            string? sid = TryGetSessionUserSid(windowsSessionId);
+            if (string.IsNullOrWhiteSpace(sid))
+            {
+                error = $"Could not resolve user SID for WTS session {windowsSessionId}.";
+                return false;
+            }
+
+            string desktopKey = $@"{sid}\Control Panel\Desktop";
+            string metricsKey = $@"{sid}\Control Panel\Desktop\WindowMetrics";
+
+            if (!WindowsRegistryReader.WriteDword(WindowsNativeMethods.HkeyUsers, desktopKey, "Win8DpiScaling", 1, out int err1))
+            {
+                error = $"Failed to write Win8DpiScaling in HKU\\{sid} (Win32 error {err1}).";
+                return false;
+            }
+
+            if (!WindowsRegistryReader.WriteDword(WindowsNativeMethods.HkeyUsers, desktopKey, "LogPixels", dpiPixels, out int err2))
+            {
+                error = $"Failed to write LogPixels in HKU\\{sid} (Win32 error {err2}).";
+                return false;
+            }
+
+            if (!WindowsRegistryReader.WriteDword(WindowsNativeMethods.HkeyUsers, metricsKey, "AppliedDPI", dpiPixels, out int err3))
+            {
+                error = $"Failed to write AppliedDPI in HKU\\{sid} (Win32 error {err3}).";
+                return false;
+            }
+
+            error = null;
+            return true;
+        }
+    }
 
     private static void EnsureWindows()
     {

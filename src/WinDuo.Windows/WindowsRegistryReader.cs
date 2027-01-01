@@ -89,4 +89,31 @@ internal static class WindowsRegistryReader
             _ = WindowsNativeMethods.RegCloseKey(handle);
         }
     }
+
+    public static bool WriteDword(IntPtr rootKey, string subKey, string valueName, int value, out int win32Error)
+    {
+        win32Error = WindowsNativeMethods.RegOpenKeyExW(rootKey, subKey, 0, WindowsNativeMethods.KeySetValue, out IntPtr handle);
+        if (win32Error != 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            int data = value;
+            win32Error = WindowsNativeMethods.RegSetValueExW(
+                handle,
+                valueName,
+                0,
+                WindowsNativeMethods.RegDword,
+                ref data,
+                sizeof(int));
+
+            return win32Error == 0;
+        }
+        finally
+        {
+            _ = WindowsNativeMethods.RegCloseKey(handle);
+        }
+    }
 }

@@ -117,10 +117,29 @@ connections without requiring a manual `winduo recover`:
    (`SessionOrchestrator.ExecuteExclusiveAsync`), re-evaluating live state under the lock before
    acting so a manual `stop` issued during a watchdog cycle always leaves the session `Stopped`.
 
-Real DXGI/PDH GPU engine/VRAM/encoder and Sunshine client-connection probes on Windows are still
-explicitly `NotImplemented` (`null`), so end-to-end GPU leak cleanup remains `[W]`/`[V]`.
+Native Windows PDH GPU/encoder/VRAM probes (`WindowsPdhGpuProbe`) and per-instance Sunshine log
+client-connection probing (`SunshineLogFileClientProbe`) are implemented in C# (`[W]`/`[V]`), with
+parsing and assembly tested on Linux (`[L]`). End-to-end GPU leak cleanup still requires Windows 11
+validation (`[V]`).
 
-## Display
+## Display & per-session DPI normalization (#4, #154)
 
 SDR, 1920×1080, 60 Hz, 100 % DPI is the PoC baseline. High refresh rate (≥120 Hz) needs a
 virtual display per session — see `docs/IDD-FEASIBILITY.md`.
+
+### Per-session DPI decision
+OpenStreamMultiSeat #154 causes black-screen capture when a session opens at 150% or 200% scaling.
+Options evaluated for normalizing DPI per session without affecting the primary console user:
+
+1. **SlimFreeRDP `/scale-desktop:100`** — sets the initial RDP scale on connect, but does not
+   override pre-existing per-user registry DPI values (`AppliedDPI` / `LogPixels`) on reconnect.
+2. **Undocumented `DisplayConfigSetDeviceInfo` (`-4`)** — mutates live display scale immediately,
+   but relies on an undocumented Windows API and must run inside the target interactive session.
+3. **Scoped `HKU\<SID>` per-user DPI write + mandatory read-back verification (chosen)** —
+   `SessionDpiNormalizer` verifies via WTS that the target session belongs to a WinDuo-managed
+   `winduo-*` account (strictly refusing session 0 or the primary user), writes `Win8DpiScaling=1`,
+   `LogPixels`, and `AppliedDPI` strictly inside `HKU\<SID>\Control Panel\Desktop`, and immediately
+   re-reads `QueryDpiScaleAsync`. It reports `Applied` **only** when the re-read confirms the target
+   percentage; otherwise it returns `Failed` and logs a warning. Combined with SlimFreeRDP
+   `/scale-desktop:100`, this avoids undocumented APIs and guarantees the primary user's DPI is never
+   modified (`[L]` decision logic / `[W]`/`[V]` Windows effect).
