@@ -56,7 +56,18 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
-            services.AddSingleton<IGpuMonitor, WindowsGpuMonitor>();
+            services.AddSingleton<IGpuMonitor>(sp =>
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    throw new PlatformNotSupportedException("WindowsGpuMonitor requires Windows 11.");
+                }
+
+                return new WindowsGpuMonitor(
+                    sp.GetRequiredService<IProcessRunner>(),
+                    streamingHostConfigRoot: Path.Combine(options.DataDirectory, "sunshine"),
+                    timeProvider: sp.GetRequiredService<TimeProvider>());
+            });
             services.AddSingleton<INamedPipeServerFactory>(new WindowsPipeServerFactory());
         }
         else

@@ -8,12 +8,13 @@ using WinDuo.Windows.Native;
 namespace WinDuo.Windows;
 
 /// <summary>
-/// Windows 11 implementation of <see cref="IGpuMonitor"/>.
+/// Windows 11 implementation of <see cref="IGpuMonitor"/> (#3).
 /// <para>
-/// Honesty boundary: DXGI/PDH per-process GPU engine utilization, VRAM allocation, encoder session
-/// activity, and Sunshine client connection probes are not yet implemented in native C#. Those
-/// fields explicitly return <c>null</c> with <see cref="TelemetryProbeStatus.NotImplemented"/> so
-/// the watchdog never acts on invented zeros or booleans.
+/// Samples per-process GPU engine utilization, video encoder activity, and dedicated VRAM via PDH
+/// (<see cref="WindowsPdhGpuProbe"/>) and Moonlight client connection state from the instance's own
+/// Sunshine log (<see cref="SunshineLogFileClientProbe"/>). Any field whose live probe fails stays
+/// <c>null</c> (never invented zeros or booleans) and <see cref="GpuSessionTelemetry.ProbeStatus"/>
+/// reports <see cref="TelemetryProbeStatus.Partial"/> or <see cref="TelemetryProbeStatus.Unavailable"/>.
 /// </para>
 /// <para>
 /// Ownership boundary: <see cref="ReleaseOrphanedGpuResourcesAsync"/> strictly refuses to touch any
@@ -25,9 +26,14 @@ namespace WinDuo.Windows;
 [SupportedOSPlatform("windows")]
 public sealed class WindowsGpuMonitor(
     IProcessRunner processRunner,
+    string? streamingHostConfigRoot = null,
+    IProcessGpuTelemetrySource? gpuTelemetrySource = null,
+    ISunshineClientTelemetrySource? clientTelemetrySource = null,
     TimeProvider? timeProvider = null,
     TimeSpan? processStopTimeout = null) : IGpuMonitor
 {
+    private readonly IProcessGpuTelemetrySource _gpuSource = gpuTelemetrySource ?? new WindowsPdhGpuProbe();
+    private readonly ISunshineClientTelemetrySource _clientSource = clientTelemetrySource ?? new SunshineLogFileClientProbe(streamingHostConfigRoot);
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly TimeSpan _stopTimeout = processStopTimeout ?? TimeSpan.FromSeconds(10);
 
@@ -42,7 +48,10 @@ public sealed class WindowsGpuMonitor(
 
         ArgumentNullException.ThrowIfNull(session);
 
+        bool processVerified = false;
+        int verifiedPid = 0;
         string processNote = "No tracked streaming host PID.";
+
         if (session.StreamingHostProcessId is int pid && WatchdogOwnershipGuard.CanTerminateProcess(session, pid))
         {
             bool running = await processRunner.IsRunningAsync(pid, cancellationToken);
@@ -52,9 +61,16 @@ public sealed class WindowsGpuMonitor(
             }
             else if (WindowsNativeMethods.ProcessIdToSessionId(unchecked((uint)pid), out uint actualSessionId))
             {
-                processNote = session.WindowsSessionId is int expectedSid && actualSessionId == (uint)expectedSid
-                    ? $"Tracked streaming host PID {pid} verified in WTS session {actualSessionId}."
-                    : $"Tracked streaming host PID {pid} belongs to WTS session {actualSessionId} (expected {session.WindowsSessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}).";
+                if (session.WindowsSessionId is int expectedSid && actualSessionId == (uint)expectedSid)
+                {
+                    processVerified = true;
+                    verifiedPid = pid;
+                    processNote = $"Tracked streaming host PID {pid} verified in WTS session {actualSessionId}.";
+                }
+                else
+                {
+                    processNote = $"Tracked streaming host PID {pid} belongs to WTS session {actualSessionId} (expected {session.WindowsSessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}).";
+                }
             }
             else
             {
@@ -62,18 +78,27 @@ public sealed class WindowsGpuMonitor(
             }
         }
 
-        return new GpuSessionTelemetry(
-            InstanceName: session.InstanceName,
-            WindowsSessionId: session.WindowsSessionId,
-            ProbeStatus: TelemetryProbeStatus.NotImplemented,
-            AdapterLuid: null,
-            GpuUtilizationPercent: null,
-            AllocatedVramMb: null,
-            EncoderSessionActive: null,
-            ClientConnected: null,
-            CaptureStalledOrBlackFrame: null,
-            SampledAtUtc: _time.GetUtcNow(),
-            DiagnosticNote: $"{processNote} DXGI/PDH GPU engine, VRAM, encoder, and Moonlight client probes are not yet implemented in C# (returning unknown/null).");
+        if (!processVerified)
+        {
+            return GpuTelemetryAssembler.Assemble(
+                session,
+                processVerifiedInSession: false,
+                gpuSnapshot: null,
+                clientSnapshot: null,
+                sampledAtUtc: _time.GetUtcNow(),
+                processNote: processNote);
+        }
+
+        var gpuSnapshot = await _gpuSource.SampleProcessGpuAsync(verifiedPid, cancellationToken);
+        var clientSnapshot = await _clientSource.SampleClientAsync(session, cancellationToken);
+
+        return GpuTelemetryAssembler.Assemble(
+            session,
+            processVerifiedInSession: true,
+            gpuSnapshot: gpuSnapshot,
+            clientSnapshot: clientSnapshot,
+            sampledAtUtc: _time.GetUtcNow(),
+            processNote: processNote);
     }
 
     public async Task<GpuResourceReleaseResult> ReleaseOrphanedGpuResourcesAsync(
