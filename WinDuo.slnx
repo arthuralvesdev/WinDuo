@@ -6,6 +6,7 @@
     <Project Path="src/WinDuo.Windows/WinDuo.Windows.csproj" />
     <Project Path="src/WinDuo.Service/WinDuo.Service.csproj" />
     <Project Path="src/WinDuo.Cli/WinDuo.Cli.csproj" />
+    <Project Path="src/WinDuo.Manager/WinDuo.Manager.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/WinDuo.TestDoubles/WinDuo.TestDoubles.csproj" />
@@ -15,6 +16,7 @@
     <Project Path="tests/WinDuo.Service.Tests/WinDuo.Service.Tests.csproj" />
     <Project Path="tests/WinDuo.Watchdog.Tests/WinDuo.Watchdog.Tests.csproj" />
     <Project Path="tests/WinDuo.Controllers.Tests/WinDuo.Controllers.Tests.csproj" />
+    <Project Path="tests/WinDuo.Manager.Tests/WinDuo.Manager.Tests.csproj" />
     <Project Path="tests/WinDuo.Architecture.Tests/WinDuo.Architecture.Tests.csproj" />
   </Folder>
 </Solution>

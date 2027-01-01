@@ -14,5 +14,6 @@
     <ProjectReference Include="..\..\src\WinDuo.Windows\WinDuo.Windows.csproj" />
     <ProjectReference Include="..\..\src\WinDuo.Service\WinDuo.Service.csproj" />
     <ProjectReference Include="..\..\src\WinDuo.Cli\WinDuo.Cli.csproj" />
+    <ProjectReference Include="..\..\src\WinDuo.Manager\WinDuo.Manager.csproj" />
   </ItemGroup>
 </Project>

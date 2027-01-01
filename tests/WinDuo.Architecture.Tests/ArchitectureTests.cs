@@ -4,6 +4,7 @@ using WinDuo.Cli;
 using WinDuo.Core.Domain;
 using WinDuo.Diagnostics;
 using WinDuo.Integrations.Sunshine;
+using WinDuo.Manager;
 using WinDuo.Service;
 using WinDuo.Windows;
 using Xunit;
@@ -30,7 +31,8 @@ public sealed class ArchitectureBoundaryTests
         [
             typeof(InstanceName).Assembly,
             typeof(DoctorEngine).Assembly,
-            typeof(SunshineAdapter).Assembly
+            typeof(SunshineAdapter).Assembly,
+            typeof(TrayManagerViewModel).Assembly
         ];
 
         foreach (var asm in crossPlatform)
@@ -51,7 +53,8 @@ public sealed class ArchitectureBoundaryTests
             typeof(SunshineAdapter).Assembly,
             typeof(WindowsSessionPlatform).Assembly,
             typeof(WinDuoWorker).Assembly,
-            typeof(CliApplication).Assembly
+            typeof(CliApplication).Assembly,
+            typeof(TrayManagerViewModel).Assembly
         ];
 
         foreach (var asm in production)
@@ -59,6 +62,17 @@ public sealed class ArchitectureBoundaryTests
             var refs = asm.GetReferencedAssemblies().Select(a => a.Name).ToList();
             Assert.DoesNotContain("WinDuo.TestDoubles", refs);
         }
+    }
+
+    [Fact]
+    public void WinDuoManager_ReferencesOnlyWinDuoCore()
+    {
+        var refs = typeof(TrayManagerViewModel).Assembly.GetReferencedAssemblies()
+            .Select(a => a.Name)
+            .Where(n => n is not null && n.StartsWith("WinDuo.", StringComparison.Ordinal))
+            .ToList();
+
+        Assert.Equal(["WinDuo.Core"], refs);
     }
 
     [Fact]

@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>WinDuo.Manager UI-agnostic view models, tray state controller, client profiles, CPU affinity, and GPU selection orchestration.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinDuo.Core\WinDuo.Core.csproj" />
+  </ItemGroup>
+</Project>
