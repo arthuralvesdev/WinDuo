@@ -41,7 +41,7 @@ public sealed class DoctorTests
             new AudioEndpointInfo("out-1", "Speakers", false, true),
             new AudioEndpointInfo("in-1", "Microphone", true, true)
         ],
-        MultiRdp: new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: "OK"),
+        MultiRdp: new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: "OK", SingleSessionPerUserDisabled: true),
         UacPolicy: new UacPolicyInfo(true, 5, true, false),
         AntiCheatComponents: antiCheat ?? []);
 
@@ -227,7 +227,7 @@ public sealed class DoctorTests
     {
         var host = HealthyWindowsHost() with
         {
-            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: null, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: null)
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: null, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: null, SingleSessionPerUserDisabled: true)
         };
 
         var report = await DoctorEngine.CreateDefault().RunAsync(
@@ -239,5 +239,43 @@ public sealed class DoctorTests
         var rdp = report.Results.Single(r => r.Id == "DOC-RDP-01");
         Assert.Equal(DiagnosticSeverity.Unknown, rdp.Severity);
         Assert.Contains("SCM", rdp.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Doctor_SingleSessionPerUserEnabled_FailsRdpCheck()
+    {
+        var host = HealthyWindowsHost() with
+        {
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: true, Details: null, SingleSessionPerUserDisabled: false)
+        };
+
+        var report = await DoctorEngine.CreateDefault().RunAsync(
+            WinDuoConfiguration.CreateDefault(),
+            new StubHostProbe(host),
+            "sunshine.exe",
+            "wfreerdp.exe");
+
+        var rdp = report.Results.Single(r => r.Id == "DOC-RDP-01");
+        Assert.Equal(DiagnosticSeverity.Fail, rdp.Severity);
+        Assert.Contains("fSingleSessionPerUser", rdp.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Doctor_TermWrapOffsetMismatchAfterWindowsUpdate_WarnsWithRollbackRemediation()
+    {
+        var host = HealthyWindowsHost() with
+        {
+            MultiRdp = new MultiRdpStatus(RdpEnabled: true, TermServiceRunning: true, TermWrapInstalled: true, TermWrapOffsetMatched: false, Details: null, SingleSessionPerUserDisabled: true)
+        };
+
+        var report = await DoctorEngine.CreateDefault().RunAsync(
+            WinDuoConfiguration.CreateDefault(),
+            new StubHostProbe(host),
+            "sunshine.exe",
+            "wfreerdp.exe");
+
+        var rdp = report.Results.Single(r => r.Id == "DOC-RDP-01");
+        Assert.Equal(DiagnosticSeverity.Warning, rdp.Severity);
+        Assert.Contains("rollback-termwrap.ps1", rdp.Remediation, StringComparison.OrdinalIgnoreCase);
     }
 }

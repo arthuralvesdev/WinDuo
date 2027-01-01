@@ -43,7 +43,8 @@ public sealed record MultiRdpStatus(
     bool? TermServiceRunning,
     bool TermWrapInstalled,
     bool? TermWrapOffsetMatched,
-    string? Details);
+    string? Details,
+    bool? SingleSessionPerUserDisabled = null);
 
 /// <summary>
 /// Snapshot of host hardware and OS policies. Nullable sections distinguish "not probed / unknown"

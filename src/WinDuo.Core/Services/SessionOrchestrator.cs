@@ -92,6 +92,7 @@ public sealed class SessionOrchestrator
     private readonly IStreamingHostAdapter _streaming;
     private readonly ICredentialStore _credentials;
     private readonly IWindowsAccountManager? _accounts;
+    private readonly IHostProbe? _hostProbe;
     private readonly OrchestratorOptions _options;
     private readonly SessionEventJournal _journal;
     private readonly TimeProvider _time;
@@ -111,7 +112,8 @@ public sealed class SessionOrchestrator
         SessionEventJournal journal,
         TimeProvider? timeProvider = null,
         IEnumerable<ISessionLifecycleHook>? hooks = null,
-        IWindowsAccountManager? accountManager = null)
+        IWindowsAccountManager? accountManager = null,
+        IHostProbe? hostProbe = null)
     {
         _ports = ports;
         _platform = platform;
@@ -120,6 +122,7 @@ public sealed class SessionOrchestrator
         _streaming = streaming;
         _credentials = credentials;
         _accounts = accountManager;
+        _hostProbe = hostProbe;
         _options = options;
         _journal = journal;
         _time = timeProvider ?? TimeProvider.System;
@@ -215,6 +218,22 @@ public sealed class SessionOrchestrator
         if (!_platform.IsSupportedOnCurrentOs)
         {
             throw new PlatformNotSupportedException("WinDuo sessions can only be started on Windows 11.");
+        }
+
+        if (_hostProbe is not null)
+        {
+            var hostCaps = await _hostProbe.ProbeAsync(cancellationToken);
+            var preflight = MultiRdpPreflightPolicy.Evaluate(hostCaps.MultiRdp);
+            if (!preflight.Allowed)
+            {
+                _journal.Record(instance.Value, SessionEventLevel.Error, preflight.Message);
+                throw new SessionStartException(preflight.Message);
+            }
+
+            if (!string.IsNullOrWhiteSpace(preflight.Warning))
+            {
+                _journal.Record(instance.Value, SessionEventLevel.Warning, preflight.Warning);
+            }
         }
 
         SessionEntry entry;

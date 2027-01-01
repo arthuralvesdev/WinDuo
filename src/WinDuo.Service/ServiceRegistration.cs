@@ -54,6 +54,7 @@ public static class ServiceRegistration
             services.AddSingleton<IProcessRunner, WindowsProcessRunner>();
             services.AddSingleton<ICredentialStore>(new WindowsCredentialStore(Path.Combine(options.DataDirectory, "credentials")));
             services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
+            services.AddSingleton<IHostProbe, WindowsHostProbe>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
             services.AddSingleton<IGpuMonitor>(sp =>

@@ -91,6 +91,11 @@ public sealed class WindowsHostProbe : IHostProbe
             @"SYSTEM\CurrentControlSet\Control\Terminal Server",
             "fDenyTSConnections");
 
+        int? singleSession = WindowsRegistryReader.ReadDword(
+            WindowsNativeMethods.HkeyLocalMachine,
+            @"SYSTEM\CurrentControlSet\Control\Terminal Server",
+            "fSingleSessionPerUser");
+
         string? serviceDll = WindowsRegistryReader.ReadString(
             WindowsNativeMethods.HkeyLocalMachine,
             @"SYSTEM\CurrentControlSet\Services\TermService\Parameters",
@@ -98,12 +103,13 @@ public sealed class WindowsHostProbe : IHostProbe
 
         bool? termServiceRunning = TryQueryServiceRunning("TermService");
 
-        if (denyTs is null && serviceDll is null && termServiceRunning is null)
+        if (denyTs is null && singleSession is null && serviceDll is null && termServiceRunning is null)
         {
             return null;
         }
 
         bool rdpEnabled = denyTs == 0;
+        bool? singleSessionDisabled = singleSession is int s ? s == 0 : null;
         bool termWrapInstalled = !string.IsNullOrWhiteSpace(serviceDll) &&
             serviceDll.Contains("TermWrap", StringComparison.OrdinalIgnoreCase);
 
@@ -116,7 +122,8 @@ public sealed class WindowsHostProbe : IHostProbe
             TermServiceRunning: termServiceRunning,
             TermWrapInstalled: termWrapInstalled,
             TermWrapOffsetMatched: offsetMatched,
-            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(CultureInfo.InvariantCulture) ?? "<unreadable>"}, TermServiceRunning={termServiceRunning?.ToString() ?? "<unreadable>"}, TermWrapOffsetMatched={offsetMatched?.ToString() ?? "<unknown>"}");
+            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(CultureInfo.InvariantCulture) ?? "<unreadable>"}, fSingleSessionPerUser={singleSession?.ToString(CultureInfo.InvariantCulture) ?? "<unreadable>"}, TermServiceRunning={termServiceRunning?.ToString() ?? "<unreadable>"}, TermWrapOffsetMatched={offsetMatched?.ToString() ?? "<unknown>"}",
+            SingleSessionPerUserDisabled: singleSessionDisabled);
     }
 
     private static bool? TryQueryServiceRunning(string serviceName)

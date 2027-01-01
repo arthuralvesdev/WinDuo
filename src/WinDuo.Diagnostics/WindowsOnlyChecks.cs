@@ -41,7 +41,15 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Fail,
                 "TermWrap is not detected; Windows client SKUs restrict RDP to a single concurrent session.",
-                "Install TermWrap (MIT) from https://github.com/llccd/TermWrap and re-run Doctor."));
+                "Run scripts/install-termwrap.ps1 (using TermWrap MIT from https://github.com/llccd/TermWrap) and re-run Doctor."));
+        }
+
+        if (rdp.SingleSessionPerUserDisabled == false)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Fail,
+                "fSingleSessionPerUser is enabled (1), which restricts concurrent RDP sessions.",
+                "Set fSingleSessionPerUser = 0 using scripts/install-termwrap.ps1 and re-run Doctor."));
         }
 
         if (rdp.TermServiceRunning is null)
@@ -56,21 +64,29 @@ public sealed class MultiRdpCheck : IDiagnosticCheck
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
-                "TermWrap ServiceDll is configured, but live offset match was not probed.",
-                "Inspect the Windows Application Event Log for TermWrap offset finder entries."));
+                "TermWrap ServiceDll is configured, but live offset match was not found in the Application Event Log.",
+                "Inspect the Windows Application Event Log for TermWrap offset finder entries or run scripts/install-termwrap.ps1 -VerifyOnly."));
         }
 
         if (!rdp.TermWrapOffsetMatched.Value)
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Warning,
-                "TermWrap is installed, but offset match for this Windows build is unconfirmed.",
-                "Check Application Event Log for TermWrap offset finder status after Windows updates."));
+                "TermWrap is installed, but offset match failed for this Windows build (likely after a Windows Update).",
+                "Update TermWrap with scripts/install-termwrap.ps1 or restore original TermService via scripts/rollback-termwrap.ps1."));
+        }
+
+        if (rdp.SingleSessionPerUserDisabled is null)
+        {
+            return Task.FromResult(new DiagnosticCheckResult(
+                Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
+                "TermService is running and TermWrap offset is matched, but fSingleSessionPerUser could not be read.",
+                "Inspect HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\fSingleSessionPerUser."));
         }
 
         return Task.FromResult(new DiagnosticCheckResult(
             Id, Category, Title, Scope, DiagnosticSeverity.Pass,
-            "TermService is running and TermWrap offset is matched."));
+            "TermService is running, fSingleSessionPerUser is disabled (0), and TermWrap offset is matched."));
     }
 }
 
