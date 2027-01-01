@@ -24,7 +24,8 @@ public enum WatchdogRecommendedAction
     HoldForDesktopUnlock = 4,
     PauseForSecureDesktop = 5,
     NormalizeDpi = 6,
-    RearmStreamingHost = 7
+    RearmStreamingHost = 7,
+    ResumeAfterDesktopHold = 8
 }
 
 public sealed record WatchdogPolicyOptions(
@@ -65,7 +66,8 @@ public sealed record SessionHealthObservation(
     GpuSessionTelemetry Telemetry,
     bool StreamingIntentionallySuspended,
     DateTimeOffset ObservedAtUtc,
-    bool ReadyToRearmStreamingHost = false);
+    bool ReadyToRearmStreamingHost = false,
+    bool StreamingPausedForDesktopHold = false);
 
 public sealed record SessionHealthReport(
     string InstanceName,
@@ -152,7 +154,22 @@ public static class SessionHealthEvaluator
                 Findings: findings);
         }
 
-        // 3. Streaming host intentionally suspended after idle GPU release: rearm once cooldown elapses
+        // 3. Streaming host paused during lock screen or UAC Secure Desktop (#5, #101):
+        // desktop is accessible again -> automatically resume capture without manual intervention.
+        if (obs.StreamingPausedForDesktopHold)
+        {
+            findings.Add("Desktop is accessible again after lock/Secure Desktop hold; resuming streaming capture (#101).");
+            return new SessionHealthReport(
+                obs.Session.InstanceName,
+                SessionHealthStatus.Degraded,
+                WatchdogRecommendedAction.ResumeAfterDesktopHold,
+                HasIdleGpuLeak: false,
+                HasDpiDrift: hasDpiDrift,
+                TargetDpiScalePercent: targetDpi,
+                Findings: findings);
+        }
+
+        // 4. Streaming host intentionally suspended after idle GPU release: rearm once cooldown elapses
         // so new Moonlight clients can connect again without a manual 'winduo recover'.
         if (obs.StreamingIntentionallySuspended)
         {

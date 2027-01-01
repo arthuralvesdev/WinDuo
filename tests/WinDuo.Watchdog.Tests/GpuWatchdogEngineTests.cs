@@ -23,7 +23,8 @@ public sealed class GpuWatchdogEngineTests
 
     private (SessionOrchestrator Orchestrator, GpuWatchdogEngine Watchdog) CreateHarness(
         WatchdogPolicyOptions? policy = null,
-        IGpuMonitor? customGpuMonitor = null)
+        IGpuMonitor? customGpuMonitor = null,
+        ISecureDesktopProbe? secureDesktopProbe = null)
     {
         var orchestrator = new SessionOrchestrator(
             new PortAllocator(),
@@ -43,7 +44,8 @@ public sealed class GpuWatchdogEngineTests
             customGpuMonitor ?? _gpu,
             _journal,
             policy ?? WatchdogPolicyOptions.Default,
-            _time);
+            _time,
+            secureDesktopProbe);
 
         return (orchestrator, watchdog);
     }
@@ -383,31 +385,69 @@ public sealed class GpuWatchdogEngineTests
     }
 
     [Fact]
-    public async Task DesktopLockedAndSecureDesktop_HoldCleanlyWithoutRestartLoop_Regression101()
+    public async Task DesktopLockedAndSecureDesktop_PauseCaptureAndResumeWithoutRestartLoop_Regression101()
     {
-        var (orchestrator, watchdog) = CreateHarness();
+        var probe = new FakeSecureDesktopProbe();
+        var (orchestrator, watchdog) = CreateHarness(secureDesktopProbe: probe);
+        var seat = InstanceName.Parse("winduo-seat1");
         var started = await orchestrator.StartAsync(Profiles.Seat("winduo-seat1"));
         int originalStreamingPid = started.StreamingHostProcessId!.Value;
+        int originalRdpPid = started.RdpClientProcessId!.Value;
 
-        // Locked desktop (#101): hold recovery, do NOT kill or restart streaming host.
-        _platform.DesktopAccess = DesktopAccessState.Locked;
+        // V-REG-101B: Lock screen detected via ISecureDesktopProbe even while WTS reports Active.
+        probe.Kind = SecureDesktopKind.Locked;
         var c1 = await watchdog.RunCycleAsync();
         Assert.Equal(SessionHealthStatus.HeldForDesktopLock, c1.Sessions[0].HealthStatus);
         Assert.Equal("held-desktop-lock", c1.Sessions[0].ActionTaken);
-        Assert.True(await _processes.IsRunningAsync(originalStreamingPid));
+        Assert.False(await _processes.IsRunningAsync(originalStreamingPid));
+        Assert.True(await _processes.IsRunningAsync(originalRdpPid));
+        Assert.Equal(0, watchdog.RecoveryState.GetSnapshot("winduo-seat1")!.ConsecutiveRecoveries);
 
-        // UAC Secure Desktop (#101): pause cleanly, never bypass UAC.
-        _platform.DesktopAccess = DesktopAccessState.SecureDesktopUac;
+        // Repeated cycles while locked must stay held without entering a restart loop.
         var c2 = await watchdog.RunCycleAsync();
-        Assert.Equal(SessionHealthStatus.HeldForSecureDesktop, c2.Sessions[0].HealthStatus);
-        Assert.Equal("paused-secure-desktop", c2.Sessions[0].ActionTaken);
-        Assert.True(await _processes.IsRunningAsync(originalStreamingPid));
+        Assert.Equal("held-desktop-lock", c2.Sessions[0].ActionTaken);
+        Assert.Equal(0, watchdog.RecoveryState.GetSnapshot("winduo-seat1")!.ConsecutiveRecoveries);
+        Assert.Empty(_platform.LoggedOff);
 
-        // Desktop unlocked -> resumes Healthy and returns session to Running.
-        _platform.DesktopAccess = DesktopAccessState.Accessible;
+        // Desktop unlocked -> automatically resumes streaming capture and returns to Running.
+        probe.Kind = SecureDesktopKind.DefaultDesktop;
         var c3 = await watchdog.RunCycleAsync();
-        Assert.Equal(SessionHealthStatus.Healthy, c3.Sessions[0].HealthStatus);
-        Assert.Equal(SessionState.Running, orchestrator.GetSession(InstanceName.Parse("winduo-seat1"))!.State);
+        Assert.Equal(WatchdogRecommendedAction.ResumeAfterDesktopHold, c3.Sessions[0].RecommendedAction);
+        Assert.Equal("resumed-after-desktop-hold", c3.Sessions[0].ActionTaken);
+
+        var resumed = orchestrator.GetSession(seat)!;
+        Assert.Equal(SessionState.Running, resumed.State);
+        Assert.NotNull(resumed.StreamingHostProcessId);
+        Assert.NotEqual(originalStreamingPid, resumed.StreamingHostProcessId);
+        Assert.True(await _processes.IsRunningAsync(resumed.StreamingHostProcessId.Value));
+
+        // V-REG-101A: UAC Secure Desktop detected -> pauses capture cleanly without bypassing UAC, then resumes.
+        int resumedPid = resumed.StreamingHostProcessId.Value;
+        probe.Kind = SecureDesktopKind.SecureDesktopUac;
+        var c4 = await watchdog.RunCycleAsync();
+        Assert.Equal(SessionHealthStatus.HeldForSecureDesktop, c4.Sessions[0].HealthStatus);
+        Assert.Equal("paused-secure-desktop", c4.Sessions[0].ActionTaken);
+        Assert.False(await _processes.IsRunningAsync(resumedPid));
+        Assert.True(await _processes.IsRunningAsync(originalRdpPid));
+        Assert.Equal(0, watchdog.RecoveryState.GetSnapshot("winduo-seat1")!.ConsecutiveRecoveries);
+
+        // UAC dismissed -> automatically resumes capture.
+        probe.Kind = SecureDesktopKind.DefaultDesktop;
+        var c5 = await watchdog.RunCycleAsync();
+        Assert.Equal("resumed-after-desktop-hold", c5.Sessions[0].ActionTaken);
+        Assert.Equal(SessionState.Running, orchestrator.GetSession(seat)!.State);
+        Assert.Empty(_platform.LoggedOff);
+    }
+
+    private sealed class FakeSecureDesktopProbe : ISecureDesktopProbe
+    {
+        public SecureDesktopProbeStatus Status { get; set; } = SecureDesktopProbeStatus.Available;
+        public SecureDesktopKind Kind { get; set; } = SecureDesktopKind.DefaultDesktop;
+
+        public Task<SecureDesktopObservation> ProbeSessionAsync(
+            int windowsSessionId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new SecureDesktopObservation(windowsSessionId, Status, Kind));
     }
 
     [Fact]

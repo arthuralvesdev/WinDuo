@@ -88,3 +88,17 @@ public sealed class UnsupportedGpuMonitor : IGpuMonitor
     public Task<GpuResourceReleaseResult> ReleaseOrphanedGpuResourcesAsync(SessionRuntimeInfo session, CancellationToken cancellationToken = default) =>
         throw new PlatformNotSupportedException(Message);
 }
+
+public sealed class UnsupportedSecureDesktopProbe : ISecureDesktopProbe
+{
+    private const string Message = "Secure Desktop / lock-screen probing requires Windows 11.";
+
+    public Task<SecureDesktopObservation> ProbeSessionAsync(
+        int windowsSessionId,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(new SecureDesktopObservation(
+            windowsSessionId,
+            SecureDesktopProbeStatus.NotImplemented,
+            SecureDesktopKind.Unknown,
+            DiagnosticNote: Message));
+}

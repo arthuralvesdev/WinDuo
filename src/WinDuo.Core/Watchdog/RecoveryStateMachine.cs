@@ -14,7 +14,8 @@ public sealed record InstanceRecoverySnapshot(
     DateTimeOffset? LastRecoveryAttemptUtc,
     DateTimeOffset? CooldownUntilUtc,
     DateTimeOffset? HealthySinceUtc,
-    bool StreamingSuspendedForIdleGpu);
+    bool StreamingSuspendedForIdleGpu,
+    bool StreamingPausedForDesktopHold = false);
 
 /// <summary>
 /// Per-instance recovery state machine enforcing bounded retry counts, exponential backoff,
@@ -133,6 +134,35 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
         }
     }
 
+    public void RecordDesktopHoldPause(string instanceName)
+    {
+        lock (_sync)
+        {
+            var tracker = GetOrCreate(instanceName);
+            tracker.StreamingPausedForDesktopHold = true;
+            tracker.HealthySinceUtc = null;
+        }
+    }
+
+    public bool IsStreamingPausedForDesktopHold(string instanceName)
+    {
+        lock (_sync)
+        {
+            return _trackers.TryGetValue(instanceName, out var tracker) && tracker.StreamingPausedForDesktopHold;
+        }
+    }
+
+    public void RecordDesktopHoldResumed(string instanceName)
+    {
+        lock (_sync)
+        {
+            if (_trackers.TryGetValue(instanceName, out var tracker))
+            {
+                tracker.StreamingPausedForDesktopHold = false;
+            }
+        }
+    }
+
     public void RecordClientConnected(string instanceName)
     {
         lock (_sync)
@@ -196,7 +226,8 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
                     t.LastRecoveryAttemptUtc,
                     t.CooldownUntilUtc,
                     t.HealthySinceUtc,
-                    t.StreamingSuspendedForIdleGpu)
+                    t.StreamingSuspendedForIdleGpu,
+                    t.StreamingPausedForDesktopHold)
                 : null;
         }
     }
@@ -222,6 +253,7 @@ public sealed class RecoveryStateMachine(WatchdogPolicyOptions? policy = null)
         public DateTimeOffset? HealthySinceUtc { get; set; }
         public DateTimeOffset? RearmNotBeforeUtc { get; set; }
         public bool StreamingSuspendedForIdleGpu { get; set; }
+        public bool StreamingPausedForDesktopHold { get; set; }
         public bool DpiNotImplementedWarned { get; set; }
         public bool UnknownTelemetryWarned { get; set; }
     }

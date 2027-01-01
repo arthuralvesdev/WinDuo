@@ -29,7 +29,8 @@ public sealed class GpuWatchdogEngine(
     IGpuMonitor gpuMonitor,
     SessionEventJournal journal,
     WatchdogPolicyOptions? policy = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    ISecureDesktopProbe? secureDesktopProbe = null)
 {
     private readonly WatchdogPolicyOptions _policy = policy ?? WatchdogPolicyOptions.Default;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
@@ -103,6 +104,12 @@ public sealed class GpuWatchdogEngine(
         if (observedSession.WindowsSessionId is int sid && WatchdogOwnershipGuard.CanLogoffSession(observedSession, sid))
         {
             desktopAccess = await platform.QueryDesktopAccessAsync(sid, cancellationToken);
+            if (secureDesktopProbe is not null && desktopAccess != DesktopAccessState.Disconnected)
+            {
+                var secureObs = await secureDesktopProbe.ProbeSessionAsync(sid, cancellationToken);
+                desktopAccess = SecureDesktopStateInterpreter.CombineWithWtsAccess(desktopAccess, secureObs);
+            }
+
             observedDpi = await platform.QueryDpiScaleAsync(sid, cancellationToken);
         }
 
@@ -163,6 +170,7 @@ public sealed class GpuWatchdogEngine(
 
             bool suspendedForIdleGpu = _recovery.IsStreamingSuspendedForIdleGpu(instance.Value);
             bool readyToRearm = _recovery.IsReadyToRearmStreamingHost(instance.Value, now);
+            bool pausedForDesktopHold = _recovery.IsStreamingPausedForDesktopHold(instance.Value);
 
             var observation = new SessionHealthObservation(
                 Session: live,
@@ -174,7 +182,8 @@ public sealed class GpuWatchdogEngine(
                 Telemetry: telemetry,
                 StreamingIntentionallySuspended: suspendedForIdleGpu,
                 ObservedAtUtc: now,
-                ReadyToRearmStreamingHost: readyToRearm);
+                ReadyToRearmStreamingHost: readyToRearm,
+                StreamingPausedForDesktopHold: pausedForDesktopHold);
 
             var report = SessionHealthEvaluator.Evaluate(observation, _policy);
             string actionTaken = await ExecuteActionAsync(instance, scope, live, report, now, ct);
@@ -244,13 +253,25 @@ public sealed class GpuWatchdogEngine(
                 return "none";
 
             case WatchdogRecommendedAction.HoldForDesktopUnlock:
-                scope.SetState(SessionState.Degraded, FirstFindingOrNull(report.Findings));
-                journal.Record(instance.Value, SessionEventLevel.Warning, FirstFinding(report.Findings, "Desktop locked; holding recovery (#101)."));
-                return "held-desktop-lock";
+                return await HandleDesktopHoldAsync(
+                    instance,
+                    scope,
+                    session,
+                    report,
+                    isSecureDesktop: false,
+                    cancellationToken);
 
             case WatchdogRecommendedAction.PauseForSecureDesktop:
-                journal.Record(instance.Value, SessionEventLevel.Info, FirstFinding(report.Findings, "Secure Desktop (UAC) active; capture paused (#101)."));
-                return "paused-secure-desktop";
+                return await HandleDesktopHoldAsync(
+                    instance,
+                    scope,
+                    session,
+                    report,
+                    isSecureDesktop: true,
+                    cancellationToken);
+
+            case WatchdogRecommendedAction.ResumeAfterDesktopHold:
+                return await HandleResumeAfterDesktopHoldAsync(instance, scope, report, cancellationToken);
 
             case WatchdogRecommendedAction.NormalizeDpi:
                 return await HandleDpiDriftAsync(instance, scope, session, report, cancellationToken);
@@ -281,6 +302,59 @@ public sealed class GpuWatchdogEngine(
 
             default:
                 return "none";
+        }
+    }
+
+    private async Task<string> HandleDesktopHoldAsync(
+        InstanceName instance,
+        SessionExclusiveScope scope,
+        SessionRuntimeInfo session,
+        SessionHealthReport report,
+        bool isSecureDesktop,
+        CancellationToken cancellationToken)
+    {
+        string reason = FirstFinding(
+            report.Findings,
+            isSecureDesktop
+                ? "Secure Desktop (UAC) active; capture paused without bypassing UAC (#101)."
+                : "Desktop locked; holding capture without entering a restart loop (#101).");
+
+        // Pause streaming capture cleanly if it is currently running, keeping the Windows session alive.
+        if (session.StreamingHostProcessId is int pid && WatchdogOwnershipGuard.CanTerminateProcess(session, pid))
+        {
+            await scope.SuspendStreamingAsync(reason, cancellationToken);
+            _recovery.RecordDesktopHoldPause(instance.Value);
+        }
+
+        scope.SetState(SessionState.Degraded, reason);
+        journal.Record(
+            instance.Value,
+            isSecureDesktop ? SessionEventLevel.Info : SessionEventLevel.Warning,
+            reason);
+
+        return isSecureDesktop ? "paused-secure-desktop" : "held-desktop-lock";
+    }
+
+    private async Task<string> HandleResumeAfterDesktopHoldAsync(
+        InstanceName instance,
+        SessionExclusiveScope scope,
+        SessionHealthReport report,
+        CancellationToken cancellationToken)
+    {
+        string reason = FirstFinding(report.Findings, "Desktop unlocked; resuming streaming capture (#101).");
+        try
+        {
+            await scope.RestartStreamingHostAsync(reason, cancellationToken);
+            _recovery.RecordDesktopHoldResumed(instance.Value);
+            return "resumed-after-desktop-hold";
+        }
+#pragma warning disable CA1031 // Resume failure must not crash the watchdog loop.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            scope.SetState(SessionState.Degraded, $"Failed to resume capture after desktop unlock: {ex.Message}");
+            journal.Record(instance.Value, SessionEventLevel.Error, $"Failed to resume capture after desktop unlock: {ex.Message}");
+            return "resume-after-hold-failed";
         }
     }
 

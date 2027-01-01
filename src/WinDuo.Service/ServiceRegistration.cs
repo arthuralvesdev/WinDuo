@@ -50,7 +50,16 @@ public static class ServiceRegistration
 
         if (OperatingSystem.IsWindows())
         {
-            services.AddSingleton<ISessionPlatform>(new WindowsSessionPlatform());
+            services.AddSingleton<ISecureDesktopProbe, WindowsSecureDesktopProbe>();
+            services.AddSingleton<ISessionPlatform>(sp =>
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    throw new PlatformNotSupportedException("WindowsSessionPlatform requires Windows 11.");
+                }
+
+                return new WindowsSessionPlatform(secureDesktopProbe: sp.GetRequiredService<ISecureDesktopProbe>());
+            });
             services.AddSingleton<IProcessRunner, WindowsProcessRunner>();
             services.AddSingleton<ICredentialStore>(new WindowsCredentialStore(Path.Combine(options.DataDirectory, "credentials")));
             services.AddSingleton<IWindowsAccountManager, WindowsAccountManager>();
@@ -74,6 +83,7 @@ public static class ServiceRegistration
         else
         {
             // Never register fake/stub production implementations on Linux: fail loudly instead.
+            services.AddSingleton<ISecureDesktopProbe, UnsupportedSecureDesktopProbe>();
             services.AddSingleton<ISessionPlatform, UnsupportedSessionPlatform>();
             services.AddSingleton<IProcessRunner, UnsupportedProcessRunner>();
             services.AddSingleton<ICredentialStore, UnsupportedCredentialStore>();

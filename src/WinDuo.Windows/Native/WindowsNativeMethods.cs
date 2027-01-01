@@ -8,6 +8,12 @@ internal static partial class WindowsNativeMethods
 {
     internal const int WtsUserName = 5;
     internal const int WtsConnectState = 8;
+    internal const int WtsSessionInfoEx = 25;
+    internal const int WtsSessionStateLock = 0;
+    internal const int WtsSessionStateUnlock = 1;
+    internal const int UoiName = 2;
+    internal const uint DesktopReadObjects = 0x0001;
+    internal const int ErrorAccessDenied = 5;
     internal const uint CreateNoWindow = 0x08000000;
     internal const uint CreateUnicodeEnvironment = 0x00000400;
     internal const int SecurityImpersonation = 2;
@@ -185,6 +191,25 @@ internal static partial class WindowsNativeMethods
 
     [LibraryImport("wtsapi32.dll")]
     internal static partial void WTSFreeMemory(IntPtr pointer);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    internal static partial IntPtr OpenInputDesktop(
+        uint dwFlags,
+        [MarshalAs(UnmanagedType.Bool)] bool fInherit,
+        uint dwDesiredAccess);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetUserObjectInformationW(
+        IntPtr hObj,
+        int nIndex,
+        IntPtr pvInfo,
+        uint nLength,
+        out uint lpnLengthNeeded);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseDesktop(IntPtr hDesktop);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

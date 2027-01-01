@@ -16,10 +16,13 @@ namespace WinDuo.Windows;
 /// with mandatory read-back verification (#4). Never invents a fake 100% value when DPI cannot be read.
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) : ISessionPlatform
+public sealed class WindowsSessionPlatform(
+    TimeSpan? sessionWaitTimeout = null,
+    ISecureDesktopProbe? secureDesktopProbe = null) : ISessionPlatform
 {
     private readonly TimeSpan _sessionWaitTimeout = sessionWaitTimeout ?? TimeSpan.FromSeconds(20);
     private readonly WindowsSessionDpiBackend _dpiBackend = new();
+    private readonly ISecureDesktopProbe _secureDesktopProbe = secureDesktopProbe ?? new WindowsSecureDesktopProbe();
 
     public bool IsSupportedOnCurrentOs => OperatingSystem.IsWindows();
 
@@ -53,7 +56,7 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
             $"Windows WTS session for '{request.Profile.WindowsAccountName}' did not appear within {_sessionWaitTimeout.TotalSeconds:0}s.");
     }
 
-    public Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default)
+    public async Task<DesktopAccessState> QueryDesktopAccessAsync(int windowsSessionId, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
         if (!WindowsNativeMethods.WTSQuerySessionInformationW(
@@ -63,18 +66,27 @@ public sealed class WindowsSessionPlatform(TimeSpan? sessionWaitTimeout = null) 
                 out IntPtr buffer,
                 out _))
         {
-            return Task.FromResult(DesktopAccessState.Disconnected);
+            return DesktopAccessState.Disconnected;
         }
 
+        DesktopAccessState wtsAccess;
         try
         {
             var connectState = (WindowsNativeMethods.WtsConnectStateClass)Marshal.ReadInt32(buffer);
-            return Task.FromResult(MapConnectState(connectState));
+            wtsAccess = MapConnectState(connectState);
         }
         finally
         {
             WindowsNativeMethods.WTSFreeMemory(buffer);
         }
+
+        if (wtsAccess == DesktopAccessState.Disconnected)
+        {
+            return DesktopAccessState.Disconnected;
+        }
+
+        var probeObservation = await _secureDesktopProbe.ProbeSessionAsync(windowsSessionId, cancellationToken);
+        return SecureDesktopStateInterpreter.CombineWithWtsAccess(wtsAccess, probeObservation);
     }
 
     public Task<int?> QueryDpiScaleAsync(int windowsSessionId, CancellationToken cancellationToken = default)
