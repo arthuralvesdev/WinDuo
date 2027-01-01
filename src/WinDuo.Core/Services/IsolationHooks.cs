@@ -28,6 +28,23 @@ public static class ProfileLayoutBuilder
 }
 
 /// <summary>
+/// Resolves the per-session audio isolation strategy (#6).
+/// Defaults to native per-session RDP audio isolation (<c>/audio-mode:redirect</c>), and selects
+/// explicit WASAPI sink routing only when a specific <see cref="AudioRoutingPlan.OutputDeviceId"/>
+/// is configured.
+/// </summary>
+public static class AudioRoutingPolicy
+{
+    public static AudioRoutingMode ResolveMode(AudioRoutingPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        return string.IsNullOrWhiteSpace(plan.OutputDeviceId)
+            ? AudioRoutingMode.RdpNativeRedirect
+            : AudioRoutingMode.ExplicitWasapiSink;
+    }
+}
+
+/// <summary>
 /// Session lifecycle hook that establishes and tears down isolated per-session audio routing.
 /// </summary>
 public sealed class AudioSessionHook(IAudioSessionRouter router, SessionEventJournal journal) : ISessionLifecycleHook
@@ -53,13 +70,22 @@ public sealed class AudioSessionHook(IAudioSessionRouter router, SessionEventJou
             journal.Record(
                 context.Instance.Value,
                 SessionEventLevel.Warning,
-                $"Per-session audio isolation is not implemented on this platform ({handle.Note ?? plan.SessionEndpointTag}).");
+                $"Per-session explicit WASAPI audio routing is not implemented on this platform ({handle.Note ?? plan.SessionEndpointTag}).");
             return;
         }
 
         lock (_sync)
         {
             _handles[context.Instance.Value] = handle;
+        }
+
+        if (handle.Status == AudioRoutingStatus.RdpNativeRedirect)
+        {
+            journal.Record(
+                context.Instance.Value,
+                SessionEventLevel.Info,
+                $"Audio isolation active via native RDP session redirect (/audio-mode:redirect) ({plan.SessionEndpointTag}).");
+            return;
         }
 
         journal.Record(context.Instance.Value, SessionEventLevel.Info, $"Audio routing established ({plan.SessionEndpointTag}).");

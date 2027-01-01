@@ -143,3 +143,20 @@ Options evaluated for normalizing DPI per session without affecting the primary 
    percentage; otherwise it returns `Failed` and logs a warning. Combined with SlimFreeRDP
    `/scale-desktop:100`, this avoids undocumented APIs and guarantees the primary user's DPI is never
    modified (`[L]` decision logic / `[W]`/`[V]` Windows effect).
+
+## Per-session audio isolation (#6)
+
+WinDuo isolates audio per session without installing third-party virtual audio drivers by default:
+
+1. **Default strategy — Native RDP session audio isolation (`AudioRoutingMode.RdpNativeRedirect`)**:
+   SlimFreeRDP launches with `/audio-mode:redirect` and `/sound:sys:winmm` (plus optional
+   `/microphone:sys:winmm,dev:<id>`). Windows creates an isolated Remote Audio endpoint scoped to
+   each `winduo-*` WTS session so Sunshine captures only that session's audio and never mixes it
+   with the primary console desktop. `WindowsAudioSessionRouter` explicitly confirms
+   `AudioRoutingStatus.RdpNativeRedirect` when no explicit `OutputDeviceId` is requested.
+2. **Future extension point — Explicit WASAPI / virtual sink (`AudioRoutingMode.ExplicitWasapiSink`)**:
+   When a profile specifies a dedicated `OutputDeviceId`, `AudioRoutingPolicy` selects
+   `ExplicitWasapiSink` and delegates to an optional `IWasapiAudioSinkProvider`. If no provider is
+   registered, `WindowsAudioSessionRouter` returns `AudioRoutingStatus.NotImplemented` and logs an
+   honest warning (never throwing `NotImplementedException` and never faking success). Real Windows
+   11 multi-seat audio isolation verification remains `[V]` (`V-REV-02`).

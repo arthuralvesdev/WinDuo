@@ -90,6 +90,32 @@ public sealed class ServiceAndIsolationTests : IDisposable
     }
 
     [Fact]
+    public async Task AudioSessionHook_WhenRdpNativeRedirect_LogsNativeModeAndTearsDownOnStop()
+    {
+        _audio.StatusToReturn = WinDuo.Core.Abstractions.AudioRoutingStatus.RdpNativeRedirect;
+        var (manager, _) = CreateManager();
+        var seat = InstanceName.Parse("winduo-seat1");
+
+        await manager.StartInstanceAsync(seat);
+        var logs = _journal.Snapshot(seat.Value);
+        Assert.Contains(logs, e => e.Level == SessionEventLevel.Info && e.Message.Contains("/audio-mode:redirect", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, e => e.Level == SessionEventLevel.Warning && e.Message.Contains("not implemented", StringComparison.Ordinal));
+
+        await manager.StopInstanceAsync(seat);
+        Assert.Single(_audio.TornDown);
+    }
+
+    [Fact]
+    public void AudioRoutingPolicy_SelectsRdpNativeByDefaultAndExplicitWasapiWhenOutputDeviceConfigured()
+    {
+        var defaultPlan = new AudioRoutingPlan("winduo-seat1", 2, IsolatedVirtualSink: true, OutputDeviceId: null, MicrophoneDeviceId: null, "tag-1");
+        var explicitPlan = new AudioRoutingPlan("winduo-seat1", 2, IsolatedVirtualSink: true, OutputDeviceId: "WASAPI-SINK-1", MicrophoneDeviceId: null, "tag-2");
+
+        Assert.Equal(AudioRoutingMode.RdpNativeRedirect, AudioRoutingPolicy.ResolveMode(defaultPlan));
+        Assert.Equal(AudioRoutingMode.ExplicitWasapiSink, AudioRoutingPolicy.ResolveMode(explicitPlan));
+    }
+
+    [Fact]
     public async Task InstanceManager_AddAndRemoveProfiles_EnforcesRules()
     {
         var (manager, _) = CreateManager();
