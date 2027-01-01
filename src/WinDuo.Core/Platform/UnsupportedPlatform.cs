@@ -102,3 +102,20 @@ public sealed class UnsupportedSecureDesktopProbe : ISecureDesktopProbe
             SecureDesktopKind.Unknown,
             DiagnosticNote: Message));
 }
+
+public sealed class UnsupportedControllerIsolationBackend : IControllerIsolationBackend
+{
+    private const string Message = "Per-session virtual controller isolation requires Windows 11.";
+
+    public Task<ControllerIsolationAudit> AuditIsolationAsync(int windowsSessionId, CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+
+    public Task<VirtualControllerDescriptor> AttachVirtualControllerAsync(string instanceName, int windowsSessionId, string profileName, CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+
+    public Task DetachVirtualControllerAsync(string controllerId, CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+
+    public Task<IReadOnlyList<VirtualControllerDescriptor>> ListActiveControllersAsync(CancellationToken cancellationToken = default) =>
+        throw new PlatformNotSupportedException(Message);
+}

@@ -160,3 +160,26 @@ WinDuo isolates audio per session without installing third-party virtual audio d
    registered, `WindowsAudioSessionRouter` returns `AudioRoutingStatus.NotImplemented` and logs an
    honest warning (never throwing `NotImplementedException` and never faking success). Real Windows
    11 multi-seat audio isolation verification remains `[V]` (`V-REV-02`).
+
+## Controller isolation & backend evaluation (#7, #162)
+
+OpenStreamMultiSeat #162 occurs when a virtual or physical gamepad intended for an isolated seat
+leaks into Steam or games running on the primary desktop.
+
+### Virtualization & HID isolation options evaluated
+| Option | License | Maintenance status | Assessment for WinDuo |
+|---|---|---|---|
+| **HIDMaestro** (`hifihedgehog/HIDMaestro`) | MIT | Actively maintained | Preferred optional per-session HID isolation backend; avoids kernel patching and BYOVD. |
+| **ViGEmBus** (`nefarius/ViGEmBus`) | MIT / BSD-3-Clause | **Archived / EOL (2023)** | Still used by Sunshine for Xbox 360 (`x360`) / DS4 virtual gamepads; no upstream security updates, and without HID filtering it leaks to all sessions. |
+| **HidHide** (`nefarius/HidHide`) | MIT | Maintained | Useful for hiding physical/virtual HIDs from non-target processes, but misconfiguration (e.g. whitelisting `steam.exe`) reproduces `#162`. |
+| **WinDuo `ControllerOwnershipManager` + `Xbox360ControllerAdapter`** | MIT (in-repo) | Maintained by WinDuo | Enforces strict per-instance `SessionId` ownership, prevents two sessions from claiming the same session or physical device, supports disconnect/reconnect without restarting the session, and audits `#162` leak conditions (`SteamXboxFilterInStack`, `SteamWhitelistedInHidHide`, `DeferredNodeRestartDetected`). |
+
+### Design
+- `ControllerOwnershipManager` (`IControllerRouter`) owns the authoritative map of virtual and
+  physical controllers per `winduo-*` instance and `WindowsSessionId`.
+- `ControllerSessionHook` attaches the configured virtual profile (default `"x360"`, VID `0x045E` /
+  PID `0x028E`) on session start and detaches all owned controllers on stop.
+- Controller disconnects mark the controller disconnected and detach only the stale virtual handle
+  without restarting or logging off the Windows session; `ReconnectForSessionAsync` re-attaches a
+  fresh virtual handle in the same session.
+- `WindowsControllerIsolationBackend` is `[W]`/`[V]` and must be validated on Windows 11 (`V-REG-162`).

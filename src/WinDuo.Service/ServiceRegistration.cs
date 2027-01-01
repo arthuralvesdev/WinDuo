@@ -66,6 +66,7 @@ public static class ServiceRegistration
             services.AddSingleton<IHostProbe, WindowsHostProbe>();
             services.AddSingleton<IAudioSessionRouter, WindowsAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, WindowsProfileIsolationManager>();
+            services.AddSingleton<IControllerIsolationBackend, WindowsControllerIsolationBackend>();
             services.AddSingleton<IGpuMonitor>(sp =>
             {
                 if (!OperatingSystem.IsWindows())
@@ -90,9 +91,12 @@ public static class ServiceRegistration
             services.AddSingleton<IWindowsAccountManager, UnsupportedWindowsAccountManager>();
             services.AddSingleton<IAudioSessionRouter, UnsupportedAudioSessionRouter>();
             services.AddSingleton<IProfileIsolationManager, UnsupportedProfileIsolationManager>();
+            services.AddSingleton<IControllerIsolationBackend, UnsupportedControllerIsolationBackend>();
             services.AddSingleton<IGpuMonitor, UnsupportedGpuMonitor>();
             services.AddSingleton<INamedPipeServerFactory, CrossPlatformPipeServerFactory>();
         }
+
+        services.AddSingleton<IControllerRouter, ControllerOwnershipManager>();
 
         services.AddSingleton<ISessionLifecycleHook>(sp => new ProfileIsolationHook(
             sp.GetRequiredService<IProfileIsolationManager>(),
@@ -101,6 +105,10 @@ public static class ServiceRegistration
 
         services.AddSingleton<ISessionLifecycleHook>(sp => new AudioSessionHook(
             sp.GetRequiredService<IAudioSessionRouter>(),
+            sp.GetRequiredService<SessionEventJournal>()));
+
+        services.AddSingleton<ISessionLifecycleHook>(sp => new ControllerSessionHook(
+            sp.GetRequiredService<IControllerRouter>(),
             sp.GetRequiredService<SessionEventJournal>()));
 
         services.AddSingleton(sp => new OrchestratorOptions(

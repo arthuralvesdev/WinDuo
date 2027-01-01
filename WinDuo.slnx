@@ -14,6 +14,7 @@
     <Project Path="tests/WinDuo.Integrations.Tests/WinDuo.Integrations.Tests.csproj" />
     <Project Path="tests/WinDuo.Service.Tests/WinDuo.Service.Tests.csproj" />
     <Project Path="tests/WinDuo.Watchdog.Tests/WinDuo.Watchdog.Tests.csproj" />
+    <Project Path="tests/WinDuo.Controllers.Tests/WinDuo.Controllers.Tests.csproj" />
     <Project Path="tests/WinDuo.Architecture.Tests/WinDuo.Architecture.Tests.csproj" />
   </Folder>
 </Solution>
