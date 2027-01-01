@@ -125,7 +125,10 @@ validation (`[V]`).
 ## Display & per-session DPI normalization (#4, #154)
 
 SDR, 1920×1080, 60 Hz, 100 % DPI is the PoC baseline. High refresh rate (≥120 Hz) needs a
-virtual display per session — see `docs/IDD-FEASIBILITY.md`.
+virtual display per session — see [docs/IDDCX-FEASIBILITY.md](IDDCX-FEASIBILITY.md) (`#14`:
+recommends deferring a custom UMDF2 `IddCx` driver until after W1–W6 Windows 11 validation,
+keeping the native RDP session display as the v1 baseline and explicitly rejecting kernel
+modifications or BYOVD).
 
 ### Per-session DPI decision
 OpenStreamMultiSeat #154 causes black-screen capture when a session opens at 150% or 200% scaling.
