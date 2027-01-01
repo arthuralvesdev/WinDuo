@@ -88,7 +88,7 @@ public sealed class GpuTopologyCheck : IDiagnosticCheck
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
-                "GPU PCIe topology and hardware encoder probing are not yet implemented in native WindowsHostProbe.",
+                "GPU PCIe topology and hardware encoder information could not be probed on this host.",
                 "Run scripts/diagnose-host.ps1 on Windows 11 to inspect GPUs and PCI location."));
         }
 
@@ -144,7 +144,7 @@ public sealed class DisplayHostCheck : IDiagnosticCheck
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
-                "Host display topology probing is not yet implemented in native WindowsHostProbe.",
+                "Host display topology could not be probed via DisplayConfig on this host.",
                 "Run scripts/diagnose-host.ps1 on Windows 11 to inspect monitors and scaling."));
         }
 
@@ -191,7 +191,7 @@ public sealed class AudioCapabilitiesCheck : IDiagnosticCheck
         {
             return Task.FromResult(new DiagnosticCheckResult(
                 Id, Category, Title, Scope, DiagnosticSeverity.Unknown,
-                "CoreAudio endpoint probing is not yet implemented in native WindowsHostProbe.",
+                "CoreAudio endpoints could not be probed on this host.",
                 "Run scripts/diagnose-host.ps1 on Windows 11 to list audio devices."));
         }
 

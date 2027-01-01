@@ -1,18 +1,20 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using WinDuo.Core.Abstractions;
 using WinDuo.Core.Domain;
+using WinDuo.Core.Services;
 using WinDuo.Windows.Native;
 
 namespace WinDuo.Windows;
 
 /// <summary>
 /// Windows 11 host probe for WinDuo Doctor ([W]/[V]).
-/// Reads real Windows registry values for UAC/lock policies, TermWrap/RDP configuration, and
-/// informational AntiCheat service presence. Leaves hardware subsystems not yet probed natively
-/// (DXGI GPUs, displays, CoreAudio endpoints) as <c>null</c> so Doctor reports <c>Unknown</c>
+/// Probes DXGI/SetupAPI GPUs, DisplayConfig monitors, CoreAudio endpoints, Windows Event Log
+/// TermWrap offset status, registry UAC/RDP policies, and informational AntiCheat service keys.
+/// Any subsystem whose live read fails returns <c>null</c> so Doctor reports <c>Unknown</c>
 /// rather than fabricated pass/fail results.
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -35,17 +37,19 @@ public sealed class WindowsHostProbe : IHostProbe
             throw new PlatformNotSupportedException("WindowsHostProbe requires Windows 11.");
         }
 
+        var gpus = HostProbeInterpreter.InterpretGpus(WindowsHardwareProbes.ProbeGpus());
+        var displays = HostProbeInterpreter.InterpretDisplays(WindowsHardwareProbes.ProbeDisplays());
+        var audioEndpoints = HostProbeInterpreter.InterpretAudioEndpoints(WindowsHardwareProbes.ProbeAudioEndpoints());
+
         var caps = new HostCapabilities(
             OperatingSystem: RuntimeInformation.OSDescription,
             OsVersion: Environment.OSVersion.Version.ToString(),
             IsWindows: true,
             IsElevated: Environment.IsPrivilegedProcess,
             LogicalProcessorCount: Environment.ProcessorCount,
-            // DXGI GPU topology, DisplayConfig monitors, and CoreAudio endpoints are not yet probed natively in C#.
-            // Returning null causes Doctor to emit DiagnosticSeverity.Unknown instead of fake Pass/Fail.
-            Gpus: null,
-            Displays: null,
-            AudioEndpoints: null,
+            Gpus: gpus,
+            Displays: displays,
+            AudioEndpoints: audioEndpoints,
             MultiRdp: ProbeMultiRdp(),
             UacPolicy: ProbeUacPolicy(),
             AntiCheatComponents: ProbeAntiCheatServices());
@@ -103,13 +107,16 @@ public sealed class WindowsHostProbe : IHostProbe
         bool termWrapInstalled = !string.IsNullOrWhiteSpace(serviceDll) &&
             serviceDll.Contains("TermWrap", StringComparison.OrdinalIgnoreCase);
 
-        // Live TermWrap offset match requires reading Application Event Log; keep null (Unknown) rather than guessing.
+        bool? offsetMatched = termWrapInstalled
+            ? HostProbeInterpreter.EvaluateTermWrapOffsetMatched(WindowsHardwareProbes.ProbeTermWrapEvents())
+            : null;
+
         return new MultiRdpStatus(
             RdpEnabled: rdpEnabled,
             TermServiceRunning: termServiceRunning,
             TermWrapInstalled: termWrapInstalled,
-            TermWrapOffsetMatched: null,
-            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<unreadable>"}, TermServiceRunning={termServiceRunning?.ToString() ?? "<unreadable>"}");
+            TermWrapOffsetMatched: offsetMatched,
+            Details: $"ServiceDll={serviceDll ?? "<unreadable>"}, fDenyTSConnections={denyTs?.ToString(CultureInfo.InvariantCulture) ?? "<unreadable>"}, TermServiceRunning={termServiceRunning?.ToString() ?? "<unreadable>"}, TermWrapOffsetMatched={offsetMatched?.ToString() ?? "<unknown>"}");
     }
 
     private static bool? TryQueryServiceRunning(string serviceName)
