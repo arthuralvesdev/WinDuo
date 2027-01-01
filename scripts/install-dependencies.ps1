@@ -58,7 +58,7 @@ $summary = @(
         Dependency = 'TermWrap'
         License    = 'MIT'
         Installed  = $termWrapOk
-        Location   = if ($termWrapOk) { $svcDll } else { 'Not detected (install via https://github.com/llccd/TermWrap)' }
+        Location   = if ($termWrapOk) { $svcDll } else { 'Not detected (run scripts/install-termwrap.ps1 with https://github.com/llccd/TermWrap)' }
     }
     [pscustomobject]@{
         Dependency = 'SlimFreeRDP'

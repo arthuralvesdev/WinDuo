@@ -57,7 +57,24 @@ WinDuo does **not** fork or bundle third-party binaries in Git. Install them exp
 By default, `install-dependencies.ps1` runs in **check-only** mode and prints the exact upstream
 repositories, licenses, and manual/assisted steps:
 - **TermWrap** (`llccd/TermWrap`, MIT) — enables concurrent RDP sessions on Windows client SKUs.
-  Installed via its own `SetupMenu.cmd` (opt-in; modifies in-memory `TermService` behavior).
+  Use WinDuo's assisted scripts (pinned version, SHA-256 verification, explicit confirmation,
+  automatic `TermService` backup, never modifies `termsrv.dll` on disk or disables Windows
+  protections):
+  ```powershell
+  # Read-only verification:
+  .\scripts\install-termwrap.ps1 -VerifyOnly
+
+  # Assisted install (after downloading the pinned release from https://github.com/llccd/TermWrap/releases):
+  .\scripts\install-termwrap.ps1 -PackagePath .\TermWrap-v1.0.2-x64.zip -ExpectedSha256 '<64-hex-sha256>'
+
+  # Complete rollback to original TermService configuration:
+  .\scripts\rollback-termwrap.ps1
+  ```
+  > [!IMPORTANT]
+  > **Windows Licensing Notice:** Microsoft Windows 11 Home and Pro license terms may restrict
+  > concurrent Remote Desktop sessions. WinDuo does not bundle TermWrap and never modifies
+  > `termsrv.dll` on disk; installing TermWrap is an explicit operator choice and you are
+  > responsible for complying with your Windows license terms.
 - **SlimFreeRDP** (`OpenstreamCo/SlimFreeRDP`, Apache-2.0) — static headless `wfreerdp.exe` placed at
   `C:\ProgramData\WinDuo\deps\SlimFreeRDP\wfreerdp.exe`.
 - **Sunshine** (`SunshineStream/Sunshine`, GPL-3.0) — installed independently (e.g.
